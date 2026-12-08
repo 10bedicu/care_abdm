@@ -24,7 +24,10 @@ from model_bakery import baker
 
 from care.emr.models.file_upload import FileUpload
 from care.emr.models.immunisation import Immunization
-from care.emr.models.medication_request import MedicationRequest
+from care.emr.models.medication_request import (
+    MedicationRequest,
+    MedicationRequestPrescription,
+)
 from care.emr.resources.encounter.constants import ClassChoices, StatusChoices
 from care.emr.resources.immunisation.immunization import ImmunizationStatus
 from care.emr.resources.medication.request.spec import MedicationRequestStatus
@@ -740,6 +743,11 @@ class HealthInformationTransferTests(CareAPITestBase):
         facility = self.create_facility(user)
         organization = self.create_facility_organization(facility)
         patient = self.create_patient()
+        prescription = baker.make(
+            MedicationRequestPrescription,
+            patient=patient,
+            encounter=self.create_encounter(patient, facility, organization),
+        )
         shared, kept_out = (
             baker.make(
                 MedicationRequest,
@@ -747,6 +755,7 @@ class HealthInformationTransferTests(CareAPITestBase):
                 encounter=self.create_encounter(
                     patient, facility, organization, extensions=extensions
                 ),
+                prescription=prescription,
                 status=MedicationRequestStatus.active.value,
                 do_not_perform=False,
             )
@@ -754,8 +763,9 @@ class HealthInformationTransferTests(CareAPITestBase):
         )
         reference = {
             "patientReference": str(patient.external_id),
-            "careContextReference": "v2::prescription::"
-            f"{timezone.localtime(shared.created_date).date()}",
+            "careContextReference": (
+                f"v2::medication_request_prescription::{prescription.external_id}"
+            ),
         }
         self.consent.hi_types = [HealthInformationType.PRESCRIPTION]
 
@@ -766,7 +776,7 @@ class HealthInformationTransferTests(CareAPITestBase):
                 [shared]
             )
 
-            # a day on which only opted-out encounters prescribed has nothing
+            # a prescription on which only opted-out encounters prescribed has nothing
             shared.delete()
             fhir.reset_mock()
             self.assertIsNone(
@@ -775,6 +785,33 @@ class HealthInformationTransferTests(CareAPITestBase):
             fhir.return_value.create_prescription_record.assert_not_called()
 
         self.assertFalse(kept_out.deleted)
+
+    def test_legacy_day_prescription_is_still_shared(self):
+        user = self.create_super_user()
+        facility = self.create_facility(user)
+        organization = self.create_facility_organization(facility)
+        patient = self.create_patient()
+        shared = baker.make(
+            MedicationRequest,
+            patient=patient,
+            encounter=self.create_encounter(patient, facility, organization),
+            status=MedicationRequestStatus.active.value,
+            do_not_perform=False,
+        )
+        reference = {
+            "patientReference": str(patient.external_id),
+            "careContextReference": (
+                f"v2::prescription::{timezone.localtime(shared.created_date).date()}"
+            ),
+        }
+        self.consent.hi_types = [HealthInformationType.PRESCRIPTION]
+
+        with patch("abdm.service.v3.gateway.Fhir") as fhir:
+            _care_context_fhir_bundle(reference, self.consent, self.last_month)
+
+            fhir.return_value.create_prescription_record.assert_called_once_with(
+                [shared]
+            )
 
     def test_encounter_outside_the_requested_range_is_not_shared(self):
         two_months_ago = care_now() - timedelta(days=60)

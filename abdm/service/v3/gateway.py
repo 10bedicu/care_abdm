@@ -119,9 +119,32 @@ def _care_context_fhir_bundle(care_context: dict, consent, date_range: dict):  #
         return None
 
     if (
+        model == "medication_request_prescription"
+        and HealthInformationType.PRESCRIPTION in consent.hi_types
+    ):
+        medication_requests = MedicationRequest.objects.filter(
+            prescription__external_id=param,
+            created_date__range=requested_range,
+            patient__external_id=patient_reference,
+        )
+        if consent.health_facility_id:
+            medication_requests = medication_requests.filter(
+                encounter__facility=consent.health_facility.facility
+            )
+        medication_requests = [
+            medication_request
+            for medication_request in medication_requests.select_related("encounter")
+            if not linking_opted_out(medication_request.encounter.extensions)
+        ]
+        if not medication_requests:
+            return None
+        return Fhir().create_prescription_record(medication_requests)
+
+    if (
         model == "prescription"
         and HealthInformationType.PRESCRIPTION in consent.hi_types
     ):
+        # kept for care contexts linked before prescriptions had an id
         medication_requests = MedicationRequest.objects.filter(
             created_date__date=param,
             created_date__range=requested_range,

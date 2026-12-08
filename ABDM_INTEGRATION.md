@@ -373,10 +373,13 @@ choice to keep a visit out of ABDM.
 - An encounter with `link_records` false is never linked, is left out of
   discovery, never causes a deep-link SMS, and is refused if it is requested.
 - A care context that spans encounters follows from that. A prescription
-  (`v2::prescription::<date>`) is linked when at least one of its medication
-  requests is of an encounter that is not opted out, and the requests of
-  opted-out encounters are left out when it is shared. An invoice is one
-  document, so a charge of an opted-out encounter keeps the whole invoice out.
+  (`v2::medication_request_prescription::<id>`) is linked when at least one of
+  its medication requests is of an encounter that is not opted out, and the
+  requests of opted-out encounters are left out when it is shared. Day-based
+  references (`v2::prescription::<date>`) already on the ledger are still
+  resolved and shared; new care contexts are not made that way. An invoice is
+  one document, so a charge of an opted-out encounter keeps the whole invoice
+  out.
 
 ### 3.4 URL Routing
 
@@ -515,7 +518,9 @@ The `Request` class is the single outbound HTTP wrapper:
   `v2::<model>::<id/param>` and is parsed back by
   `care_context_dict_from_reference_id()`:
   - `create_encounter_care_context()`
-  - `create_medication_request_care_context()`
+  - `create_medication_request_prescription_care_context()`
+  - `create_legacy_prescription_care_context()` — for day-based references
+    already on the ledger
   - `create_file_upload_care_context()`
   - `create_questionnaire_response_care_context()`
   - `create_diagnostic_report_care_context()`
@@ -633,7 +638,8 @@ The mapping used in `data_flow__health_information__transfer()`:
 
 | `reference` model | EMR source | FHIR builder |
 | --- | --- | --- |
-| `prescription` | `MedicationRequest` | `create_prescription_record()` |
+| `medication_request_prescription` | `MedicationRequest` of a `MedicationRequestPrescription` | `create_prescription_record()` |
+| `prescription` | `MedicationRequest` of that UTC day (legacy ledger rows only) | `create_prescription_record()` |
 | `encounter` | `Encounter` | `create_discharge_summary_record()` for an admission class, else `create_op_consult_record()`, by the encounter's current class and only if the consent allows that type |
 | `file_upload` | `FileUpload` | `create_health_document_record()` |
 | `questionnaire_response` | `QuestionnaireResponse` | `create_wellness_record()` |
@@ -712,7 +718,7 @@ become discoverable without manual steps:
 
 | Signal | Model | Ready when |
 | --- | --- | --- |
-| `pre_save` + `post_save` | `MedicationRequest` | first request of the day that is not a draft |
+| `pre_save` + `post_save` | `MedicationRequest` | first request of its `MedicationRequestPrescription` that is not a draft (requests without a prescription are skipped) |
 | `pre_save` + `post_save` | `Encounter` | status changes to `completed` or `discharged`, or the encounter is created in one of them |
 | `pre_save` | `FileUpload` | upload completes (`upload_completed → True`) |
 | `post_save` | `QuestionnaireResponse` | questionnaire filled |
@@ -726,12 +732,12 @@ record is linked, and to which ABHA address, is decided by
 `link_care_contexts`. Failures never crash the EMR write path.
 
 The same receivers report changes to care contexts that are already linked: a
-medication request added on a day whose prescription is `linked` queues
-`abdm.notify_care_context_update` (one notification a minute at most per
-prescription), and an encounter whose class moves between the admission classes
-and the others queues `abdm.sync_encounter_record_type`. The `Encounter`
-`pre_save` receiver also stamps the `abdm` extension on creation and keeps it
-unchanged afterwards.
+medication request added to a `MedicationRequestPrescription` whose care
+context is `linked` queues `abdm.notify_care_context_update` (one notification
+a minute at most per prescription), and an encounter whose class moves between
+the admission classes and the others queues `abdm.sync_encounter_record_type`.
+The `Encounter` `pre_save` receiver also stamps the `abdm` extension on creation
+and keeps it unchanged afterwards.
 
 ### 3.11 Background Tasks
 

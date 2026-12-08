@@ -9,7 +9,6 @@ from Crypto.Hash import SHA1
 from Crypto.PublicKey import RSA
 from django.core.exceptions import ValidationError
 from django.db.models import Q
-from django.db.models.functions import TruncDate
 from rest_framework.exceptions import APIException
 
 from abdm.extensions import linking_opted_out
@@ -22,7 +21,10 @@ from care.emr.models.encounter import Encounter
 from care.emr.models.file_upload import FileUpload
 from care.emr.models.immunisation import Immunization
 from care.emr.models.invoice import Invoice
-from care.emr.models.medication_request import MedicationRequest
+from care.emr.models.medication_request import (
+    MedicationRequest,
+    MedicationRequestPrescription,
+)
 from care.emr.models.observation import Observation
 from care.emr.models.questionnaire import QuestionnaireResponse
 from care.emr.resources.diagnostic_report.spec import DiagnosticReportStatusChoices
@@ -34,7 +36,6 @@ from care.emr.resources.medication.request.spec import MedicationRequestStatus
 from care.emr.resources.questionnaire_response.spec import (
     QuestionnaireResponseStatusChoices,
 )
-
 
 SHAREABLE_IMMUNIZATION_STATUSES = (
     ImmunizationStatus.completed.value,
@@ -146,17 +147,24 @@ def ready_care_contexts_for_encounter(encounter: Encounter):
     if encounter.status in LINKABLE_ENCOUNTER_STATUSES:
         care_contexts.append(create_encounter_care_context(encounter))
 
-    medication_requests = (
-        MedicationRequest.objects.filter(
-            patient_id=encounter.patient_id, encounter_id=encounter.id
+    prescriptions = (
+        MedicationRequestPrescription.objects.filter(
+            patient_id=encounter.patient_id,
+            encounter_id=encounter.id,
+            id__in=MedicationRequest.objects.filter(
+                patient_id=encounter.patient_id, encounter_id=encounter.id
+            )
+            .exclude(status=UNLINKABLE_MEDICATION_REQUEST_STATUS)
+            .exclude(prescription=None)
+            .values("prescription_id"),
         )
-        .exclude(status=UNLINKABLE_MEDICATION_REQUEST_STATUS)
-        .annotate(day=TruncDate("created_date"))
-        .order_by("day")
-        .distinct("day")
+        .order_by("id")
+        .distinct()
     )
-    for request in medication_requests:
-        care_contexts.append(create_medication_request_care_context(request))
+    for prescription in prescriptions:
+        care_contexts.append(
+            create_medication_request_prescription_care_context(prescription)
+        )
 
     files = FileUpload.objects.filter(
         associating_id=encounter.external_id,
@@ -249,7 +257,27 @@ def resolve_care_context(reference: str, patient, facility) -> CareContextRecord
     at_facility = {"patient": patient, "encounter__facility": facility}
 
     try:
+        if model == "medication_request_prescription":
+            prescription = MedicationRequestPrescription.objects.filter(
+                external_id=param, patient=patient, encounter__facility=facility
+            ).first()
+            if not prescription:
+                return None
+            encounter_extensions = list(
+                MedicationRequest.objects.filter(prescription=prescription)
+                .exclude(status=UNLINKABLE_MEDICATION_REQUEST_STATUS)
+                .values_list("encounter__extensions", flat=True)
+            )
+            if not encounter_extensions:
+                return None
+            # a prescription is kept out only when all of its requests are of
+            # opted-out encounters
+            return CareContextRecord(
+                all(linking_opted_out(extensions) for extensions in encounter_extensions)
+            )
+
         if model == "prescription":
+            # kept for care contexts linked before prescriptions had an id:
             # the reference names the UTC day of the request, while the records
             # shared for it are picked by the day in the local timezone
             day = datetime.combine(date.fromisoformat(param), time.min, UTC)
@@ -264,8 +292,9 @@ def resolve_care_context(reference: str, patient, facility) -> CareContextRecord
             )
             if not encounter_extensions:
                 return None
-            # a prescription covers every request of the day, across encounters:
-            # it is kept out only when all of them are of opted-out encounters
+            # a day-based prescription covers every request of the day, across
+            # encounters: it is kept out only when all of them are of opted-out
+            # encounters
             return CareContextRecord(
                 all(linking_opted_out(extensions) for extensions in encounter_extensions)
             )
@@ -338,15 +367,22 @@ def care_context_dict_from_reference_id(reference_id: str):  # noqa: PLR0911, PL
     if version != "v2":
         return None
 
+    if model == "medication_request_prescription":
+        prescription = MedicationRequestPrescription.objects.filter(
+            external_id=param
+        ).first()
+        if not prescription:
+            return None
+        return create_medication_request_prescription_care_context(prescription)
+
     if model == "prescription":
+        # kept for care contexts linked before prescriptions had an id
         medication_request = MedicationRequest.objects.filter(
             created_date__date=param
         ).first()
-
         if not medication_request:
             return None
-
-        return create_medication_request_care_context(medication_request)
+        return create_legacy_prescription_care_context(medication_request)
 
     if model == "encounter":
         encounter = Encounter.objects.filter(external_id=param).first()
@@ -420,7 +456,26 @@ def create_diagnostic_report_care_context(diagnostic_report: DiagnosticReport):
     }
 
 
-def create_medication_request_care_context(medication_request: MedicationRequest):
+def create_medication_request_prescription_care_context(
+    prescription: MedicationRequestPrescription,
+):
+    display = (
+        prescription.name
+        or f"Medication Prescribed on {prescription.created_date.date()}"
+    )
+    return {
+        "reference": f"v2::medication_request_prescription::{prescription.external_id}",
+        "display": clean_care_context_display(display),
+        "hi_type": HealthInformationType.PRESCRIPTION,
+    }
+
+
+def create_legacy_prescription_care_context(medication_request: MedicationRequest):
+    """The care context dict of a day-based prescription reference.
+
+    Kept so that a care context linked before prescriptions had an id can still
+    be sent and shared. New care contexts are not made this way.
+    """
     return {
         "reference": f"v2::prescription::{medication_request.created_date.date()}",
         "display": clean_care_context_display(

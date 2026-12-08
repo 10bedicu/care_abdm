@@ -1,5 +1,3 @@
-from datetime import UTC, datetime, time, timedelta
-
 from django.db import transaction
 from django.db.models.signals import post_save, pre_save
 from django.dispatch import receiver
@@ -16,7 +14,7 @@ from abdm.service.helper import (
     create_file_upload_care_context,
     create_immunization_care_context,
     create_invoice_care_context,
-    create_medication_request_care_context,
+    create_medication_request_prescription_care_context,
     create_questionnaire_response_care_context,
     encounter_class_hi_type,
     encounter_hi_type,
@@ -65,35 +63,30 @@ def create_care_context_on_medication_request_creation(
     sender, instance: MedicationRequest, created: bool, **kwargs
 ):
     patient = instance.patient
+    prescription = instance.prescription
     hf_id = hf_id_from_encounter(instance.encounter)
 
     if (
         instance.status == UNLINKABLE_MEDICATION_REQUEST_STATUS
         or not getattr(instance, "abdm_was_unlinkable", created)
+        or not prescription
         or not hf_id
         or not patient
     ):
         return
 
-    # a prescription is linked by the first medication request of the day that
-    # is not a draft, whether it was created that way or left draft later. The
-    # day is the one the care context reference names, which is in UTC
-    day = datetime.combine(instance.created_date.astimezone(UTC).date(), time.min, UTC)
-    is_first_of_the_day = not (
-        MedicationRequest.objects.filter(
-            encounter=instance.encounter,
-            created_date__gte=day,
-            created_date__lt=day + timedelta(days=1),
-        )
+    # a prescription is linked by the first of its medication requests that is
+    # not a draft, whether it was created that way or left draft later
+    is_first_of_the_prescription = not (
+        MedicationRequest.objects.filter(prescription=prescription)
         .exclude(status=UNLINKABLE_MEDICATION_REQUEST_STATUS)
         .exclude(pk=instance.pk)
         .exists()
     )
-    care_context = create_medication_request_care_context(instance)
+    care_context = create_medication_request_prescription_care_context(prescription)
 
-    # the prescription of the day may be linked already, by an earlier request
-    # of this encounter or by another encounter of the patient here: ABDM is
-    # then told that it has gained a record
+    # the prescription may be linked already, by an earlier request of it: ABDM
+    # is then told that it has gained a record
     if not linking_opted_out(instance.encounter.extensions) and (
         CareContext.objects.filter(
             health_facility__hf_id=hf_id,
@@ -110,7 +103,7 @@ def create_care_context_on_medication_request_creation(
             )
         )
 
-    if not is_first_of_the_day:
+    if not is_first_of_the_prescription:
         return
 
     instance.abdm_was_unlinkable = False

@@ -56,7 +56,10 @@ from care.emr.models.charge_item import ChargeItem
 from care.emr.models.diagnostic_report import DiagnosticReport
 from care.emr.models.encounter import Encounter
 from care.emr.models.invoice import Invoice
-from care.emr.models.medication_request import MedicationRequest
+from care.emr.models.medication_request import (
+    MedicationRequest,
+    MedicationRequestPrescription,
+)
 from care.emr.resources.diagnostic_report.spec import DiagnosticReportStatusChoices
 from care.emr.resources.encounter.constants import ClassChoices, StatusChoices
 from care.emr.resources.invoice.spec import InvoiceStatusOptions
@@ -209,11 +212,29 @@ class LinkingTestBase(CareAPITestBase):
             {},
         )
 
-    def medication_request(self, encounter=None, status=None, **kwargs):
+    def medication_prescription(self, encounter=None, **kwargs):
+        encounter = encounter or self.encounter
+        return baker.make(
+            MedicationRequestPrescription,
+            patient=self.patient,
+            encounter=encounter,
+            **kwargs,
+        )
+
+    def medication_request(self, encounter=None, status=None, prescription=True, **kwargs):
+        """Make a medication request. Pass a prescription, or ``None`` for none;
+        the default is a new prescription of the encounter."""
+        encounter = encounter or self.encounter
+        if prescription is True:
+            kwargs.setdefault(
+                "prescription", self.medication_prescription(encounter=encounter)
+            )
+        else:
+            kwargs["prescription"] = prescription
         return baker.make(
             MedicationRequest,
             patient=self.patient,
-            encounter=encounter or self.encounter,
+            encounter=encounter,
             status=status or MedicationRequestStatus.active.value,
             do_not_perform=False,
             **kwargs,
@@ -857,9 +878,10 @@ class OptOutTests(LinkingTestBase):
     def test_prescription_is_linked_while_one_of_its_encounters_is_not_opted_out(self):
         self.auth_with_token()
         opted_out = self.completed_encounter(extensions=OPTED_OUT)
-        request = self.medication_request(encounter=opted_out)
+        prescription_row = self.medication_prescription(encounter=opted_out)
+        self.medication_request(encounter=opted_out, prescription=prescription_row)
         prescription = self.care_context(
-            f"v2::prescription::{request.created_date.date()}",
+            f"v2::medication_request_prescription::{prescription_row.external_id}",
             HealthInformationType.PRESCRIPTION,
         )
 
@@ -868,8 +890,8 @@ class OptOutTests(LinkingTestBase):
 
         self.assertEqual(self.linked_references_in_ledger(), {self.reference})
 
-        # the same day, at a visit that was not opted out
-        self.medication_request()
+        # the same prescription, at a visit that was not opted out
+        self.medication_request(prescription=prescription_row)
         link_care_contexts(self.patient, self.health_facility, [prescription])
 
         self.assertEqual(
@@ -1068,21 +1090,26 @@ class LinkedCareContextChangeTests(LinkingTestBase):
                 setattr(instance, field, value)
             instance.save()
 
-    def prescription_of(self, medication_request):
-        return f"v2::prescription::{medication_request.created_date.date()}"
+    def prescription_of(self, prescription):
+        return f"v2::medication_request_prescription::{prescription.external_id}"
 
     def test_medication_request_added_to_a_linked_prescription_is_notified(self):
-        prescription = self.prescription_of(self.medication_request())
+        prescription_row = self.medication_prescription()
+        self.medication_request(prescription=prescription_row)
+        prescription = self.prescription_of(prescription_row)
         self.ledger_row(prescription, HealthInformationType.PRESCRIPTION)
 
         with self.captureOnCommitCallbacks(execute=True):
-            self.medication_request(status=MedicationRequestStatus.draft.value)
+            self.medication_request(
+                status=MedicationRequestStatus.draft.value,
+                prescription=prescription_row,
+            )
         self.assertEqual(self.posts(LINK_CONTEXT_NOTIFY), [])
 
         with self.captureOnCommitCallbacks(execute=True):
-            self.medication_request()
+            self.medication_request(prescription=prescription_row)
             # written in one go, they are one change
-            self.medication_request()
+            self.medication_request(prescription=prescription_row)
 
         [notify] = self.posts(LINK_CONTEXT_NOTIFY)
         notification = notify.args[1]["notification"]
@@ -1101,7 +1128,9 @@ class LinkedCareContextChangeTests(LinkingTestBase):
         self.assertEqual(self.posts(LINK_CARE_CONTEXT), [])
 
     def test_prescription_linked_by_another_encounter_is_notified(self):
-        prescription = self.prescription_of(self.medication_request())
+        prescription_row = self.medication_prescription()
+        self.medication_request(prescription=prescription_row)
+        prescription = self.prescription_of(prescription_row)
         self.ledger_row(prescription, HealthInformationType.PRESCRIPTION)
         # linked from the patient's PHR app as well, under another address
         self.ledger_row(
@@ -1112,7 +1141,10 @@ class LinkedCareContextChangeTests(LinkingTestBase):
         )
 
         with self.captureOnCommitCallbacks(execute=True):
-            self.medication_request(encounter=self.completed_encounter())
+            self.medication_request(
+                encounter=self.completed_encounter(),
+                prescription=prescription_row,
+            )
 
         self.assertEqual(
             {
@@ -1123,7 +1155,9 @@ class LinkedCareContextChangeTests(LinkingTestBase):
         )
 
     def test_prescription_change_that_is_not_shared_is_not_notified(self):
-        prescription = self.prescription_of(self.medication_request())
+        prescription_row = self.medication_prescription()
+        self.medication_request(prescription=prescription_row)
+        prescription = self.prescription_of(prescription_row)
         row = self.ledger_row(
             prescription,
             HealthInformationType.PRESCRIPTION,
@@ -1132,12 +1166,13 @@ class LinkedCareContextChangeTests(LinkingTestBase):
 
         # not linked yet: the link will carry it
         with self.captureOnCommitCallbacks(execute=True):
-            self.medication_request()
+            self.medication_request(prescription=prescription_row)
 
         CareContext.objects.filter(pk=row.pk).update(status=CareContextStatus.LINKED)
         with self.captureOnCommitCallbacks(execute=True):
             self.medication_request(
-                encounter=self.completed_encounter(extensions=OPTED_OUT)
+                encounter=self.completed_encounter(extensions=OPTED_OUT),
+                prescription=prescription_row,
             )
 
         self.assertEqual(self.posts(LINK_CONTEXT_NOTIFY), [])
@@ -1183,7 +1218,9 @@ class LinkedCareContextChangeTests(LinkingTestBase):
         self.assertEqual(len(self.posts(LINK_CONTEXT_NOTIFY)), 2)
 
     def test_change_notification_is_on_the_trail_and_settled_by_its_callback(self):
-        prescription = self.prescription_of(self.medication_request())
+        prescription_row = self.medication_prescription()
+        self.medication_request(prescription=prescription_row)
+        prescription = self.prescription_of(prescription_row)
         row = self.ledger_row(prescription, HealthInformationType.PRESCRIPTION)
 
         def notify():
@@ -1432,19 +1469,37 @@ class ReadinessSignalTests(LinkingTestBase):
         encounter = self.create_encounter(
             self.patient, self.facility, self.organization
         )
+        prescription = baker.make(
+            MedicationRequestPrescription,
+            patient=self.patient,
+            encounter=encounter,
+        )
 
-        def medication_request(status):
+        def medication_request(status, prescription=prescription):
             with self.captureOnCommitCallbacks(execute=True):
                 return baker.make(
                     MedicationRequest,
                     patient=self.patient,
                     encounter=encounter,
+                    prescription=prescription,
                     status=status,
                     do_not_perform=False,
                 )
 
         draft = medication_request(MedicationRequestStatus.draft.value)
         another_draft = medication_request(MedicationRequestStatus.draft.value)
+        self.assertEqual(self.linked_references(), [])
+
+        # without a prescription there is nothing to link
+        with self.captureOnCommitCallbacks(execute=True):
+            baker.make(
+                MedicationRequest,
+                patient=self.patient,
+                encounter=encounter,
+                prescription=None,
+                status=MedicationRequestStatus.active.value,
+                do_not_perform=False,
+            )
         self.assertEqual(self.linked_references(), [])
 
         self.save(draft, status=MedicationRequestStatus.active.value)
@@ -1454,7 +1509,7 @@ class ReadinessSignalTests(LinkingTestBase):
 
         self.assertEqual(
             self.linked_references(),
-            [f"v2::prescription::{draft.created_date.date()}"],
+            [f"v2::medication_request_prescription::{prescription.external_id}"],
         )
 
 
