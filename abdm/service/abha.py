@@ -22,8 +22,10 @@ from abdm.models import (
     AbhaAuthInvalidationReason,
     AbhaNumber,
     CareContext,
+    CareContextChange,
     CareContextStatus,
     HealthFacility,
+    record_ledger_change,
 )
 from abdm.models.abha_auth import normalize_abha_address
 from abdm.service.helper import ABDMInternalException
@@ -196,14 +198,21 @@ def invalidate_auths(auths, reason: AbhaAuthInvalidationReason) -> int:
         return 0
 
     now = timezone.now()
-    AbhaAuth.objects.filter(id__in=auth_ids).update(
-        invalidated_at=now, invalidation_reason=reason, modified_date=now
-    )
-    # links still waiting under these auths will never be sent; failing them
-    # lets a later auth take the references over
-    CareContext.objects.filter(
-        abha_auth_id__in=auth_ids, status=CareContextStatus.PENDING
-    ).update(status=CareContextStatus.FAILED, modified_date=now)
+    with transaction.atomic():
+        AbhaAuth.objects.filter(id__in=auth_ids).update(
+            invalidated_at=now, invalidation_reason=reason, modified_date=now
+        )
+        # links still waiting under these auths will never be sent; failing them
+        # lets a later auth take the references over
+        waiting = list(
+            CareContext.objects.select_for_update()
+            .filter(abha_auth_id__in=auth_ids, status=CareContextStatus.PENDING)
+            .values_list("id", flat=True)
+        )
+        CareContext.objects.filter(id__in=waiting).update(
+            status=CareContextStatus.FAILED, modified_date=now
+        )
+        record_ledger_change(waiting, CareContextChange.AUTH_INVALIDATED)
 
     return len(auth_ids)
 

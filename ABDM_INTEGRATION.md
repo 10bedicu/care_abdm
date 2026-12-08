@@ -260,7 +260,49 @@ The ledger of care contexts linked, or being linked, at a facility.
 - `request_id` — the `REQUEST-ID` of the link call, matched by the callback.
 - `legacy` — backfilled from `Transaction` history; its address is the one
   stored at the time of the upgrade, not necessarily the one linked to.
+- `transactions` — every transaction the care context was sent in, or changed
+  by (through `CareContextTransaction`). See the audit trail below.
 - Unique on (`health_facility`, `abha_address`, `reference`).
+
+##### Audit trail of a care context
+
+Every change the plugin makes to a ledger row points at a `Transaction`,
+through the join model `CareContextTransaction` (`care_context`, `transaction`,
+unique on the pair). A row keeps all of them:
+
+```python
+care_context.transactions.order_by("carecontexttransaction__id")  # oldest first
+transaction.care_contexts.all()  # the rows a transaction touched
+```
+
+The relation has no order of its own, so order it as above. The join row's
+`created_date` is when the transaction was attached.
+
+| What happened to the row | Transaction it is attached to |
+| --- | --- |
+| Queued to be linked, or taken over after a failure (`link_care_contexts`) | `UPDATE_CARE_CONTEXT`, reason `queued`, one per call, `created_by` the user who triggered it |
+| Sent in a link request, and whatever its callback, a duplicate answer or a split does to it | The `LINK_CARE_CONTEXT` transaction of that request (`reference_id` = `request_id`) |
+| Sent again one at a time after a split, or again after a requeue | The `LINK_CARE_CONTEXT` transaction of each new request, next to the earlier ones |
+| Linked by the patient from a PHR app | The `LINK_CARE_CONTEXT` transaction of the confirm (`patient_initiated_linking`) |
+| Dropped because its record is gone or no longer shareable | `UPDATE_CARE_CONTEXT`, reason `record_removed` |
+| Made `pending` again by the nightly task | `UPDATE_CARE_CONTEXT`, reason `requeued`, one per run |
+| Failed because its auth was invalidated | `UPDATE_CARE_CONTEXT`, reason `auth_invalidated` |
+| ABDM told that it gained records | `UPDATE_CARE_CONTEXT`, reason `records_added` |
+| ABDM told that it is another record type, and `hi_type` updated | `UPDATE_CARE_CONTEXT`, reason `record_type_changed` |
+| Recorded as `linked`, or settled as `linked`, because a consent named it | The `EXCHANGE_DATA` transaction of the transfer that served the consent |
+| Shared with an HIU | The `EXCHANGE_DATA` transaction of that transfer |
+
+The two notification transactions carry the `REQUEST-ID` of the
+`link/context/notify` call as `reference_id`. They are `INITIATED` until the
+callback settles them, and `FAILED` at once when ABDM refuses the call.
+
+`CareContext.request_id` stays the id of the row's current link request. Rows
+that existed before the join model are attached by migration to the
+`LINK_CARE_CONTEXT` transaction with that id; link requests they went out in
+before it are not known and not attached.
+
+Not on the trail: edits made in the Django admin, link token requests and
+deep-link SMS (neither changes a ledger row).
 
 #### Consent models — [abdm/models/consent.py](abdm/models/consent.py)
 
@@ -288,10 +330,20 @@ The ledger of care contexts linked, or being linked, at a facility.
 A unified audit log of every ABDM interaction.
 
 - **TransactionType**: `CREATE_OR_LINK_ABHA_NUMBER`, `CREATE_ABHA_ADDRESS`,
-  `SCAN_AND_SHARE`, `LINK_CARE_CONTEXT`, `EXCHANGE_DATA`, `ACCESS_DATA`.
+  `SCAN_AND_SHARE`, `LINK_CARE_CONTEXT`, `EXCHANGE_DATA`, `ACCESS_DATA`,
+  `SCAN_AND_PAY`, and `UPDATE_CARE_CONTEXT` for a change to the care context
+  ledger that is not a link request of its own. Its `meta_data` is
+  `{"reason": ...}`, one of `queued`, `requeued`, `auth_invalidated`,
+  `record_removed`, `records_added`, `record_type_changed`
+  (`CareContextChange`).
 - **TransactionStatus**: `INITIATED`, `COMPLETED`, `FAILED`, `CANCELLED`.
-- Fields: `reference_id` (request/transaction id), `type`, `status`, `meta_data`
-  (JSON payload), `created_by` (→ `users.User`).
+- Fields: `reference_id` (request/transaction id, indexed), `type`, `status`,
+  `meta_data` (JSON payload), `created_by` (→ `users.User`).
+- `care_contexts` — the ledger rows the transaction touched.
+- An outgoing `EXCHANGE_DATA` transaction is opened `INITIATED` before the
+  transfer touches a care context, and settled `COMPLETED` once the push is
+  accepted or `FAILED` when nothing is pushed. A transfer asked for again under
+  the same transaction id reuses it.
 
 #### `HealthFacility` — [abdm/models/health_facility.py](abdm/models/health_facility.py)
 
@@ -522,13 +574,26 @@ The `Request` class is the single outbound HTTP wrapper:
   encounter's class makes it another record type, in which case
   `CareContext.hi_type` is updated too.
 - `record_user_initiated_links(...)` — links a patient made from a PHR app.
-- `record_consented_link(consent, reference)` — called as a record is shared
-  under a consent. ABDM links a care context to an ABHA address and raises
+  Returns their ledger rows.
+- `record_consented_link(consent, reference, exchange)` — called as a record
+  is shared under a consent, with the `EXCHANGE_DATA` transaction of the
+  transfer. ABDM links a care context to an ABHA address and raises
   consent against that address, so a consent naming a record the ledger holds
   no link for says it is linked to the consent's address: it is recorded as
   `linked`, `via` `consent_artefact`. A `legacy` row does not count as a link
   the ledger holds, and one under the consent's address is taken over. A
   consent with no address stored records nothing.
+  A row under the consent's address that is `pending`, `requested` or `failed`
+  is settled as `linked` for the same reason, keeping its `via` and
+  `request_id`. Two cases are left as they are: the care contexts of the row's
+  auth are being sent at that moment (the send lock is held), or other care
+  contexts still wait on the link request the row went out in, since the answer
+  to that request is read by how many still wait on it. The link request's own
+  transaction is not touched.
+- `attach_transaction(transaction, care_context_ids)` and
+  `record_ledger_change(care_context_ids, reason, ...)` in
+  [abdm/models/care_context.py](abdm/models/care_context.py) write the audit
+  trail of the ledger.
 
 #### `GatewayService` — [abdm/service/v3/gateway.py](abdm/service/v3/gateway.py)
 
@@ -556,8 +621,9 @@ The largest service (~2k LOC). Key method groups:
     the artefact's address (`record_consented_link`), so the record is kept to
     that address from then on; failing to record it does not stop the transfer.
     It then resolves the EMR row, builds the matching FHIR record via `Fhir()`,
-    encrypts it (ECDH + AES-256-GCM), and POSTs to the requester's URL; records an
-    `EXCHANGE_DATA` transaction.
+    encrypts it (ECDH + AES-256-GCM), and POSTs to the requester's URL. The
+    `EXCHANGE_DATA` transaction is opened first and settled at the end, and is
+    attached to the ledger rows the transfer records, settles and shares.
   - `..._hip__on_request()`, `..._notify()`.
 - **Identity**: `identity__authentication()` — demographic verification for HIU
   consent.
@@ -693,7 +759,8 @@ front desk.
 ### 3.13 Admin
 
 [abdm/admin.py](abdm/admin.py) registers `AbhaNumber` (searchable by number/ABHA
-address/name/mobile), `AbhaAuth` (read only), `CareContext`, `ConsentArtefact`,
+address/name/mobile), `AbhaAuth` (read only), `CareContext` (with its
+transactions listed read only, oldest first), `ConsentArtefact`,
 `ConsentRequest`, `Transaction`, and `HealthFacility`. A non-production-only `delete_abdm_records` action cascade-deletes
 ABHA + consent data.
 

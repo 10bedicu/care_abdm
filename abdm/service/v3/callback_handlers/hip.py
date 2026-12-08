@@ -12,6 +12,7 @@ from abdm.models import (
     HealthFacility,
     Transaction,
     TransactionType,
+    attach_transaction,
 )
 from abdm.models.abha_auth import normalize_abha_address
 from abdm.models.base import Status
@@ -244,28 +245,35 @@ def handle_link_care_context_confirm(validated_data: dict, headers: dict):
 
     # the patient linked these from their PHR app: it is not an ABHA auth at the
     # facility, and it says nothing about who the patient's ABHA record is
-    record_user_initiated_links(
-        patient=patient,
-        health_facility=health_facility,
-        abha_address=cached_data.get("abha_address"),
-        care_contexts=care_contexts,
-        request_id=reference_id,
-    )
-
     abha_number = getattr(patient, "abha_number", None)
-    Transaction.objects.create(
-        reference_id=reference_id,
-        type=TransactionType.LINK_CARE_CONTEXT,
-        meta_data={
-            **({"abha_number": str(abha_number.external_id)} if abha_number else {}),
-            "patient": str(patient.external_id),
-            "type": "patient_initiated_linking",
-            "care_contexts": [
-                care_context["reference"] for care_context in care_contexts
-            ],
-            "hf_id": health_facility.hf_id,
-        },
-    )
+    # the links and the transaction that says where they came from, or neither
+    with transaction.atomic():
+        rows = record_user_initiated_links(
+            patient=patient,
+            health_facility=health_facility,
+            abha_address=cached_data.get("abha_address"),
+            care_contexts=care_contexts,
+            request_id=reference_id,
+        )
+
+        link_request = Transaction.objects.create(
+            reference_id=reference_id,
+            type=TransactionType.LINK_CARE_CONTEXT,
+            meta_data={
+                **(
+                    {"abha_number": str(abha_number.external_id)}
+                    if abha_number
+                    else {}
+                ),
+                "patient": str(patient.external_id),
+                "type": "patient_initiated_linking",
+                "care_contexts": [
+                    care_context["reference"] for care_context in care_contexts
+                ],
+                "hf_id": health_facility.hf_id,
+            },
+        )
+        attach_transaction(link_request, [row.id for row in rows])
 
 
 def _consented_patient(consent_detail: dict) -> Patient:

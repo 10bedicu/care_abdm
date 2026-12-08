@@ -1,13 +1,19 @@
 from datetime import timedelta
 from unittest.mock import MagicMock, patch
+from uuid import uuid4
 
 from abdm.models import (
+    AbhaAuth,
     CareContext,
     CareContextStatus,
     CareContextVia,
     HealthInformationType,
+    Transaction,
+    TransactionStatus,
+    TransactionType,
 )
 from abdm.service.helper import ABDMAPIException
+from abdm.service.linking import _send_lock
 from abdm.service.v3.gateway import (
     GatewayService,
     _care_context_belongs_to_consent,
@@ -49,7 +55,7 @@ class HealthInformationTransferTests(CareAPITestBase):
             ],
         )
 
-    def transfer(self, build, check_ownership=False):
+    def transfer(self, build, check_ownership=False, pushed=True, transaction_id="txn"):
         bundle = MagicMock()
         bundle.json.return_value = "{}"
         cipher = MagicMock(key_to_share="key", internal_nonce="nonce")
@@ -77,11 +83,12 @@ class HealthInformationTransferTests(CareAPITestBase):
             ),
         ):
             request.return_value.auth_header.return_value = {}
-            post.return_value.ok = True
+            post.return_value.ok = pushed
+            post.return_value.text = "The HIU did not take it"
             self.post = post
             result = GatewayService.data_flow__health_information__transfer(
                 {
-                    "transaction_id": "txn",
+                    "transaction_id": transaction_id,
                     "consent": self.consent,
                     "date_range": self.last_month,
                     "url": "https://hiu.example/push",
@@ -235,7 +242,7 @@ class HealthInformationTransferTests(CareAPITestBase):
             reference=care_context["careContextReference"]
         )
 
-    def share(self, abha_address, *care_contexts):
+    def share(self, abha_address, *care_contexts, without_data=(), **transfer):
         """Transfer the records of a consent granted from an ABHA address."""
         self.consent = baker.make(
             "abdm.ConsentArtefact",
@@ -245,10 +252,26 @@ class HealthInformationTransferTests(CareAPITestBase):
             care_contexts=list(care_contexts),
             hi_types=[HealthInformationType.OP_CONSULTATION],
         )
+        empty = {care_context["careContextReference"] for care_context in without_data}
         result, entries = self.transfer(
-            lambda reference, bundle: bundle, check_ownership=True
+            lambda reference, bundle: None if reference in empty else bundle,
+            check_ownership=True,
+            **transfer,
         )
         return result, [entry["careContextReference"] for entry in entries]
+
+    def exchange(self):
+        """The transaction of the one transfer made."""
+        return Transaction.objects.get(type=TransactionType.EXCHANGE_DATA)
+
+    def trail(self, care_context):
+        """The transactions the ledger rows of a care context are attached to,
+        oldest first."""
+        return list(
+            Transaction.objects.filter(
+                care_contexts__reference=care_context["careContextReference"]
+            ).order_by("carecontexttransaction__id")
+        )
 
     def test_record_shared_without_a_link_in_the_ledger_is_recorded_as_linked(self):
         self.patient_at_a_health_facility()
@@ -323,15 +346,215 @@ class HealthInformationTransferTests(CareAPITestBase):
     def test_link_in_the_ledger_is_left_as_it_is(self):
         self.patient_at_a_health_facility()
         record = self.record()
-        self.link(record, "ravi@sbx", request_id="sent")
+        self.link(
+            record, "ravi@sbx", status=CareContextStatus.LINKED, request_id="sent"
+        )
 
         _, shared = self.share("ravi@sbx", record)
 
         self.assertEqual(shared, [record["careContextReference"]])
         row = self.links(record).get()
-        self.assertEqual(row.status, CareContextStatus.PENDING)
+        self.assertEqual(row.status, CareContextStatus.LINKED)
         self.assertEqual(row.via, CareContextVia.HIP_INITIATED)
         self.assertEqual(row.request_id, "sent")
+
+    def test_link_not_yet_settled_is_linked_when_a_consent_names_it(self):
+        self.patient_at_a_health_facility()
+        link_request = baker.make(
+            Transaction,
+            reference_id="sent",
+            type=TransactionType.LINK_CARE_CONTEXT,
+            status=TransactionStatus.INITIATED,
+            meta_data={"type": "hip_initiated_linking", "care_contexts": []},
+        )
+        waiting, requested, failed = self.record(), self.record(), self.record()
+        self.link(waiting, "ravi@sbx", status=CareContextStatus.PENDING)
+        self.link(
+            requested, "ravi@sbx", status=CareContextStatus.REQUESTED, request_id="sent"
+        )
+        # the other care context of its request is not waiting on it any more
+        self.link(
+            self.record(),
+            "ravi@sbx",
+            status=CareContextStatus.FAILED,
+            request_id="refused",
+        )
+        self.link(
+            failed, "ravi@sbx", status=CareContextStatus.FAILED, request_id="refused"
+        )
+
+        self.share("ravi@sbx", waiting, requested, failed)
+
+        for record in (waiting, requested, failed):
+            with self.subTest(record=record):
+                row = self.links(record).get()
+                self.assertEqual(row.status, CareContextStatus.LINKED)
+                # it is the link that was asked for from here, now known to be held
+                self.assertEqual(row.via, CareContextVia.HIP_INITIATED)
+                self.assertEqual(self.trail(record), [self.exchange()])
+        self.assertEqual(self.links(requested).get().request_id, "sent")
+        # the link request is left to its own callback
+        link_request.refresh_from_db()
+        self.assertEqual(link_request.status, TransactionStatus.INITIATED)
+
+    def test_link_is_not_settled_while_others_wait_on_its_request(self):
+        self.patient_at_a_health_facility()
+        record, other = self.record(), self.record()
+        for care_context in (record, other):
+            self.link(
+                care_context,
+                "ravi@sbx",
+                status=CareContextStatus.REQUESTED,
+                request_id="sent together",
+            )
+
+        _, shared = self.share("ravi@sbx", record)
+
+        self.assertEqual(shared, [record["careContextReference"]])
+        self.assertEqual(self.links(record).get().status, CareContextStatus.REQUESTED)
+        self.assertEqual(self.links(other).get().status, CareContextStatus.REQUESTED)
+
+        # once the other is answered for, nothing is read off the request any more
+        self.links(other).update(status=CareContextStatus.LINKED)
+        self.share("ravi@sbx", record)
+
+        self.assertEqual(self.links(record).get().status, CareContextStatus.LINKED)
+
+    def test_link_is_not_settled_while_its_care_contexts_are_being_sent(self):
+        self.patient_at_a_health_facility()
+        auth = baker.make(
+            AbhaAuth, health_facility=self.health_facility, abha_address="ravi@sbx"
+        )
+        record = self.record()
+        self.link(
+            record, "ravi@sbx", status=CareContextStatus.PENDING, abha_auth=auth
+        )
+        sending = _send_lock(auth.pk)
+        sending.acquire()
+        self.addCleanup(sending.release)
+
+        _, shared = self.share("ravi@sbx", record)
+
+        self.assertEqual(shared, [record["careContextReference"]])
+        self.assertEqual(self.links(record).get().status, CareContextStatus.PENDING)
+
+        sending.release()
+        self.share("ravi@sbx", record)
+
+        self.assertEqual(self.links(record).get().status, CareContextStatus.LINKED)
+        # and the lock is given back for the care contexts to be sent
+        with _send_lock(auth.pk):
+            pass
+
+    def test_transfer_is_one_transaction_from_before_a_record_is_read(self):
+        self.patient_at_a_health_facility()
+        record = self.record()
+        self.consent = baker.make(
+            "abdm.ConsentArtefact",
+            health_facility=self.health_facility,
+            patient=self.patient,
+            abha_address="ravi@sbx",
+            care_contexts=[record],
+            hi_types=[HealthInformationType.OP_CONSULTATION],
+        )
+        seen = []
+
+        def build(reference, bundle):
+            seen.append(self.exchange().status)
+            return bundle
+
+        self.transfer(build, check_ownership=True)
+
+        exchange = self.exchange()
+        self.assertEqual(seen, [TransactionStatus.INITIATED])
+        self.assertEqual(exchange.reference_id, "txn")
+        self.assertEqual(exchange.status, TransactionStatus.COMPLETED)
+        self.assertEqual(
+            exchange.meta_data,
+            {"consent_artefact": str(self.consent.external_id), "is_incoming": False},
+        )
+
+        # asked for again under the same id, it goes on under the same transaction
+        with self.assertRaises(ABDMAPIException):
+            self.transfer(build, check_ownership=True, pushed=False)
+        self.assertEqual(self.exchange().status, TransactionStatus.FAILED)
+        self.assertEqual(seen[-1], TransactionStatus.INITIATED)
+
+        self.transfer(build, check_ownership=True)
+        self.assertEqual(self.exchange().status, TransactionStatus.COMPLETED)
+
+    def test_transfer_that_sends_nothing_is_a_failed_transaction(self):
+        self.patient_at_a_health_facility()
+        record = self.record()
+
+        with self.assertRaises(ABDMAPIException):
+            self.share("ravi@sbx", record, without_data=[record])
+
+        self.post.assert_not_called()
+        exchange = self.exchange()
+        self.assertEqual(exchange.status, TransactionStatus.FAILED)
+        # the link was recorded as the consent named it, and says so
+        self.assertEqual(self.links(record).get().status, CareContextStatus.LINKED)
+        self.assertEqual(self.trail(record), [exchange])
+
+    def test_transfer_of_data_that_was_received_is_another_transaction(self):
+        self.patient_at_a_health_facility()
+        received = baker.make(
+            Transaction,
+            reference_id="txn",
+            type=TransactionType.EXCHANGE_DATA,
+            meta_data={"consent_artefact": str(uuid4()), "is_incoming": True},
+        )
+
+        self.share("ravi@sbx", self.record())
+
+        sent = Transaction.objects.exclude(pk=received.pk).get()
+        self.assertEqual(sent.meta_data["is_incoming"], False)
+        received.refresh_from_db()
+        self.assertEqual(received.status, TransactionStatus.COMPLETED)
+        self.assertFalse(received.care_contexts.exists())
+
+    def test_transfer_points_at_the_care_contexts_it_shares(self):
+        self.patient_at_a_health_facility()
+        recorded, linked, without_data, refused = (self.record() for _ in range(4))
+        self.link(linked, "ravi@sbx", status=CareContextStatus.LINKED)
+        self.link(linked, "second@sbx", status=CareContextStatus.LINKED)
+        self.link(without_data, "ravi@sbx", status=CareContextStatus.LINKED)
+        self.link(refused, "second@sbx", status=CareContextStatus.LINKED)
+
+        self.share(
+            "ravi@sbx",
+            recorded,
+            linked,
+            without_data,
+            refused,
+            without_data=[without_data],
+        )
+
+        exchange = self.exchange()
+        self.assertEqual(
+            set(exchange.care_contexts.values_list("reference", "abha_address")),
+            {
+                (recorded["careContextReference"], "ravi@sbx"),
+                (linked["careContextReference"], "ravi@sbx"),
+            },
+        )
+
+        # shared again, a care context points at each transfer once, whether or
+        # not the HIU took it
+        for _ in range(2):
+            self.share("ravi@sbx", linked, transaction_id="again")
+        with self.assertRaises(ABDMAPIException):
+            self.share("ravi@sbx", linked, transaction_id="refused", pushed=False)
+
+        self.assertEqual(
+            [(shared.reference_id, shared.status) for shared in self.trail(linked)],
+            [
+                ("txn", TransactionStatus.COMPLETED),
+                ("again", TransactionStatus.COMPLETED),
+                ("refused", TransactionStatus.FAILED),
+            ],
+        )
 
     def test_refused_care_context_is_not_recorded(self):
         self.patient_at_a_health_facility()

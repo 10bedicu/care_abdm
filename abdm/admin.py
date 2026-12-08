@@ -6,6 +6,7 @@ from .models import (
     AbhaAuth,
     AbhaNumber,
     CareContext,
+    CareContextTransaction,
     ConsentArtefact,
     ConsentRequest,
     Transaction,
@@ -63,6 +64,51 @@ class AbhaAuthAdmin(admin.ModelAdmin):
         return False
 
 
+class CareContextTransactionInline(admin.TabularInline):
+    """The transactions a care context was sent in, or changed by, oldest first."""
+
+    model = CareContextTransaction
+    extra = 0
+    ordering = ("id",)
+    fields = ("transaction", "status", "meta_data", "created_by", "attached_on")
+    readonly_fields = fields
+    verbose_name = "transaction"
+    verbose_name_plural = "transactions"
+
+    def get_queryset(self, request):
+        return (
+            super()
+            .get_queryset(request)
+            .select_related("transaction", "transaction__created_by")
+        )
+
+    @admin.display(description="status")
+    def status(self, obj):
+        return obj.transaction.get_status_display()
+
+    @admin.display(description="meta data")
+    def meta_data(self, obj):
+        return obj.transaction.meta_data
+
+    @admin.display(description="created by")
+    def created_by(self, obj):
+        return obj.transaction.created_by
+
+    @admin.display(description="attached on")
+    def attached_on(self, obj):
+        return obj.created_date
+
+    # the trail is written by what changes the ledger, and is not edited
+    def has_add_permission(self, request, obj=None):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
 @admin.register(CareContext)
 class CareContextAdmin(admin.ModelAdmin):
     list_display = (
@@ -76,6 +122,7 @@ class CareContextAdmin(admin.ModelAdmin):
     search_fields = ("reference", "abha_address", "request_id")
     list_filter = ("status", "via", "legacy")
     raw_id_fields = ("patient", "abha_auth")
+    inlines = (CareContextTransactionInline,)
 
 
 admin.site.register(ConsentArtefact)

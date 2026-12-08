@@ -86,6 +86,28 @@ LINK_CARE_CONTEXT = {
 }
 
 
+# the reasons are the values of CareContextChange
+UPDATE_CARE_CONTEXT = {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+        "reason": {
+            "type": "string",
+            "enum": [
+                "queued",
+                "requeued",
+                "auth_invalidated",
+                "record_removed",
+                "records_added",
+                "record_type_changed",
+            ],
+        },
+    },
+    "additionalProperties": False,
+    "required": ["reason"],
+}
+
+
 EXCHANGE_DATA = {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",

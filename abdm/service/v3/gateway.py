@@ -6,6 +6,7 @@ from typing import Any
 import requests
 from django.db import transaction
 from django.db.models import Q
+from django.utils import timezone
 
 from abdm.extensions import linking_opted_out
 from abdm.models import (
@@ -13,7 +14,9 @@ from abdm.models import (
     HealthInformationType,
     Purpose,
     Transaction,
+    TransactionStatus,
     TransactionType,
+    attach_transaction,
 )
 from abdm.service.helper import (
     SHAREABLE_IMMUNIZATION_STATUSES,
@@ -249,19 +252,79 @@ def _care_context_belongs_to_consent(care_context: dict, consent) -> bool:
     )
 
 
-def _record_consented_link(consent, reference: str):
-    """Keep the ledger to a care context that is about to be shared. The ledger
-    is kept as records are shared, it is not a condition of sharing them."""
+def _record_consented_link(consent, reference: str, exchange: Transaction):
+    """Keep the ledger to a care context that is about to be shared, on the
+    transaction of the transfer that shares it. The ledger is kept as records
+    are shared, it is not a condition of sharing them."""
     from abdm.service.linking import record_consented_link
 
     try:
         with transaction.atomic():
-            record_consented_link(consent, reference)
+            record_consented_link(consent, reference, exchange)
     except Exception:
         logger.exception(
             "ABDM_DEBUG__DATA_FLOW__HEALTH_INFORMATION__TRANSFER :: Failed to record the link of care context %s",
             reference,
         )
+
+
+def _attach_shared_care_contexts(consent, references: list, exchange: Transaction):
+    """Note on the ledger which care contexts a transfer sends, under the
+    address of its consent. As with recording a link, it does not hold up the
+    transfer."""
+    if not (consent.patient_id and consent.health_facility_id and references):
+        return
+
+    try:
+        with transaction.atomic():
+            attach_transaction(
+                exchange,
+                CareContext.objects.filter(
+                    health_facility_id=consent.health_facility_id,
+                    patient_id=consent.patient_id,
+                    abha_address=consent.abha_address,
+                    reference__in=references,
+                ).values_list("id", flat=True),
+            )
+    except Exception:
+        logger.exception(
+            "ABDM_DEBUG__DATA_FLOW__HEALTH_INFORMATION__TRANSFER :: Failed to attach transaction %s to the care contexts it shares",
+            exchange.reference_id,
+        )
+
+
+def _open_exchange(reference_id: str, consent) -> Transaction:
+    """The transaction of a transfer to an HIU, opened before a care context is
+    touched so that what the transfer does to the ledger can point at it. A
+    transfer asked for again goes on under the transaction it has."""
+    exchange = (
+        Transaction.objects.filter(
+            reference_id=reference_id,
+            type=TransactionType.EXCHANGE_DATA,
+            meta_data__is_incoming=False,
+        )
+        .order_by("-id")
+        .first()
+    )
+    if exchange:
+        _settle_exchange(exchange, TransactionStatus.INITIATED)
+        return exchange
+
+    return Transaction.objects.create(
+        reference_id=reference_id,
+        type=TransactionType.EXCHANGE_DATA,
+        status=TransactionStatus.INITIATED,
+        meta_data={
+            "consent_artefact": str(consent.external_id),
+            "is_incoming": False,
+        },
+    )
+
+
+def _settle_exchange(exchange: Transaction, status: TransactionStatus):
+    Transaction.objects.filter(pk=exchange.pk).update(
+        status=status, modified_date=timezone.now()
+    )
 
 
 def _grouped_care_contexts(patient, care_contexts: list[dict]) -> list[dict]:
@@ -721,6 +784,24 @@ class GatewayService:
                 detail="Provide a consent to transfer health information"
             )
 
+        exchange = _open_exchange(data.get("transaction_id"), consent)
+        try:
+            result = GatewayService._transfer_health_information(
+                data, consent, exchange
+            )
+        except Exception:
+            _settle_exchange(exchange, TransactionStatus.FAILED)
+            raise
+
+        _settle_exchange(exchange, TransactionStatus.COMPLETED)
+        return result
+
+    @staticmethod
+    def _transfer_health_information(
+        data: DataFlowHealthInformationTransferBody,
+        consent,
+        exchange: Transaction,
+    ) -> DataFlowHealthInformationTransferResponse:
         cipher = Cipher(
             external_public_key=data.get("key_material__public_key"),
             external_nonce=data.get("key_material__nonce"),
@@ -746,7 +827,9 @@ class GatewayService:
                 )
                 continue
 
-            _record_consented_link(consent, care_context.get("careContextReference"))
+            _record_consented_link(
+                consent, care_context.get("careContextReference"), exchange
+            )
 
             try:
                 fhir_data = _care_context_fhir_bundle(
@@ -790,6 +873,11 @@ class GatewayService:
             f"ABDM_DEBUG__DATA_FLOW__HEALTH_INFORMATION__TRANSFER :: Entries: {entries}"
         )
 
+        # before the push, so that a push that fails still says what it held
+        _attach_shared_care_contexts(
+            consent, [entry["careContextReference"] for entry in entries], exchange
+        )
+
         payload = {
             "pageNumber": 1,
             "pageCount": 1,
@@ -826,15 +914,6 @@ class GatewayService:
 
         if not response.ok:
             raise ABDMAPIException(detail=GatewayService.handle_error(response.text))
-
-        Transaction.objects.create(
-            reference_id=data.get("transaction_id"),
-            type=TransactionType.EXCHANGE_DATA,
-            meta_data={
-                "consent_artefact": str(consent.external_id),
-                "is_incoming": False,
-            },
-        )
 
         return {
             "errored_care_context_references": errored_care_context_references,

@@ -12,6 +12,7 @@ from abdm.models import (
     CallbackStatus,
     CallbackType,
     CareContext,
+    CareContextChange,
     CareContextStatus,
     CareContextVia,
     HealthFacility,
@@ -27,12 +28,15 @@ from abdm.service.linking import (
     discoverable_care_contexts,
     is_linking_opted_out,
     link_care_contexts,
+    notify_care_context_updated,
+    send_pending_care_contexts,
 )
 from abdm.service.v3.callback_handlers import CallbackProcessingError
 from abdm.service.v3.callback_handlers.hip import (
     handle_link_care_context_confirm,
     handle_link_care_context_init,
     handle_link_on_carecontext,
+    handle_links_context_on_notify,
     handle_patient_care_context_discover,
     handle_patient_share,
     handle_patients_sms_on_notify,
@@ -72,6 +76,22 @@ DUPLICATE_LINK_REQUEST = {"code": "ABDM-9999", "message": "Duplicate HIP link re
 ON_DISCOVER = "/user-initiated-linking/v3/patient/care-context/on-discover"
 ON_INIT = "/user-initiated-linking/v3/link/care-context/on-init"
 ON_CONFIRM = "/user-initiated-linking/v3/link/care-context/on-confirm"
+
+# what a transaction on the trail of a care context is, and how it stands
+LINK = TransactionType.LINK_CARE_CONTEXT
+QUEUED, REQUEUED, AUTH_INVALIDATED, RECORD_REMOVED, RECORDS_ADDED, TYPE_CHANGED = (
+    CareContextChange.QUEUED.value,
+    CareContextChange.REQUEUED.value,
+    CareContextChange.AUTH_INVALIDATED.value,
+    CareContextChange.RECORD_REMOVED.value,
+    CareContextChange.RECORDS_ADDED.value,
+    CareContextChange.RECORD_TYPE_CHANGED.value,
+)
+INITIATED, COMPLETED, FAILED = (
+    TransactionStatus.INITIATED,
+    TransactionStatus.COMPLETED,
+    TransactionStatus.FAILED,
+)
 
 
 class LinkingTestBase(CareAPITestBase):
@@ -134,6 +154,22 @@ class LinkingTestBase(CareAPITestBase):
 
     def posts(self, path):
         return [call for call in self.gateway.post.call_args_list if call.args[0] == path]
+
+    def link_request(self):
+        """The transaction of the one link request made."""
+        return Transaction.objects.get(type=TransactionType.LINK_CARE_CONTEXT)
+
+    def trail(self, row):
+        """The transactions a care context is attached to, oldest first: the
+        reason of a change to the ledger or the type of anything else, and the
+        status."""
+        return [
+            (
+                audit.meta_data.get("reason") or TransactionType(audit.type),
+                TransactionStatus(audit.status),
+            )
+            for audit in row.transactions.order_by("carecontexttransaction__id")
+        ]
 
     def linked_references(self, link_request):
         return [
@@ -284,7 +320,7 @@ class LinkCareContextsTests(LinkingTestBase):
         self.auth_with_token()
         link_care_contexts(self.patient, self.health_facility, user=self.user)
         self.assertEqual(len(self.posts(LINK_CARE_CONTEXT)), 1)
-        self.assertEqual(Transaction.objects.get().created_by, self.user)
+        self.assertEqual(self.link_request().created_by, self.user)
 
         # requested, linked, and under a newer auth for a different address
         link_care_contexts(self.patient, self.health_facility)
@@ -348,7 +384,7 @@ class LinkCareContextsTests(LinkingTestBase):
         self.assertEqual(row.status, CareContextStatus.PENDING)
         self.assertIsNone(row.request_id)
         self.assertEqual(len(self.posts(GENERATE_TOKEN)), 1)
-        self.assertEqual(Transaction.objects.get().status, TransactionStatus.FAILED)
+        self.assertEqual(self.link_request().status, TransactionStatus.FAILED)
 
     def test_refused_link_token_request_invalidates_the_auths_for_that_address(self):
         other_address = self.auth(abha_address="second@sbx")
@@ -483,7 +519,7 @@ class AlreadyLinkedTests(LinkingTestBase):
             row.refresh_from_db()
             self.assertEqual(row.status, CareContextStatus.LINKED)
             self.assertEqual(
-                Transaction.objects.get().status, TransactionStatus.COMPLETED
+                self.link_request().status, TransactionStatus.COMPLETED
             )
 
         retry_failed_care_contexts()
@@ -620,7 +656,156 @@ class AlreadyLinkedTests(LinkingTestBase):
         )
         row.refresh_from_db()
         self.assertEqual(row.status, CareContextStatus.REQUESTED)
-        self.assertEqual(Transaction.objects.get().status, TransactionStatus.INITIATED)
+        self.assertEqual(self.link_request().status, TransactionStatus.INITIATED)
+
+
+class AuditTrailTests(LinkingTestBase):
+    """Every change to a care context in the ledger points at a transaction."""
+
+    def test_care_context_points_at_what_queued_it_and_at_its_link_request(self):
+        self.auth_with_token()
+
+        link_care_contexts(self.patient, self.health_facility, user=self.user)
+
+        row = CareContext.objects.get()
+        self.assertEqual(self.trail(row), [(QUEUED, COMPLETED), (LINK, INITIATED)])
+        queued, link_request = row.transactions.order_by("carecontexttransaction__id")
+        self.assertEqual(queued.type, TransactionType.UPDATE_CARE_CONTEXT)
+        self.assertEqual(queued.meta_data, {"reason": "queued"})
+        self.assertEqual(queued.created_by, self.user)
+        self.assertEqual(link_request.reference_id, row.request_id)
+        self.assertEqual(list(link_request.care_contexts.all()), [row])
+
+        for _ in range(2):  # ABDM repeats callbacks
+            self.link_callback(row.request_id)
+        # nothing is taken, so nothing is written
+        link_care_contexts(self.patient, self.health_facility, user=self.user)
+
+        self.assertEqual(self.trail(row), [(QUEUED, COMPLETED), (LINK, COMPLETED)])
+        self.assertEqual(Transaction.objects.count(), 2)
+
+    def test_care_contexts_queued_together_share_one_transaction(self):
+        self.auth()
+        self.completed_encounter()
+
+        link_care_contexts(self.patient, self.health_facility)
+
+        queued = Transaction.objects.get()
+        self.assertEqual(queued.meta_data, {"reason": "queued"})
+        self.assertEqual(queued.care_contexts.count(), 2)
+        self.assertIsNone(queued.created_by)
+
+    def test_care_context_sent_on_its_own_keeps_the_request_that_was_split(self):
+        self.auth_with_token()
+        other = f"v2::encounter::{self.completed_encounter().external_id}"
+        self.refuse_links(
+            lambda references: (
+                DUPLICATE_LINK_REQUEST if self.reference in references else None
+            )
+        )
+
+        link_care_contexts(self.patient, self.health_facility)
+
+        rows = {row.reference: row for row in CareContext.objects.all()}
+        self.assertEqual(
+            self.trail(rows[self.reference]),
+            [(QUEUED, COMPLETED), (LINK, FAILED), (LINK, COMPLETED)],
+        )
+        self.assertEqual(
+            self.trail(rows[other]),
+            [(QUEUED, COMPLETED), (LINK, FAILED), (LINK, INITIATED)],
+        )
+        together, *_ = rows[other].transactions.filter(
+            type=TransactionType.LINK_CARE_CONTEXT
+        ).order_by("carecontexttransaction__id")
+        self.assertEqual(together.care_contexts.count(), 2)
+
+    def test_care_context_made_pending_again_points_at_the_run_that_did_it(self):
+        self.auth_with_token()
+        link_care_contexts(self.patient, self.health_facility)
+        row = CareContext.objects.get()
+        self.link_callback(
+            row.request_id, {"code": "ABDM-9999", "message": "Unable to process"}
+        )
+
+        retry_failed_care_contexts()
+        # a run that finds nothing to requeue writes nothing
+        retry_failed_care_contexts()
+
+        self.assertEqual(
+            self.trail(row),
+            [
+                (QUEUED, COMPLETED),
+                (LINK, FAILED),
+                (REQUEUED, COMPLETED),
+                (LINK, INITIATED),
+            ],
+        )
+        self.assertEqual(Transaction.objects.count(), 4)
+
+    def test_unanswered_link_request_is_requeued_with_the_failed_ones(self):
+        auth = self.auth()
+        stale, failed, recent, linked = (
+            self.ledger_row(
+                f"v2::file_upload::{uuid()}",
+                HealthInformationType.RECORD_ARTIFACT,
+                status=status,
+                abha_auth=auth,
+                request_id="sent",
+            )
+            for status in (
+                CareContextStatus.REQUESTED,
+                CareContextStatus.FAILED,
+                CareContextStatus.REQUESTED,
+                CareContextStatus.LINKED,
+            )
+        )
+        CareContext.objects.filter(pk=stale.pk).update(
+            modified_date=timezone.now() - timedelta(days=2)
+        )
+
+        with patch(
+            "abdm.tasks.retry_failed_care_contexts.send_pending_care_contexts_batch"
+        ):
+            retry_failed_care_contexts()
+
+        requeued = Transaction.objects.get()
+        self.assertEqual(requeued.meta_data, {"reason": "requeued"})
+        self.assertEqual(set(requeued.care_contexts.all()), {stale, failed})
+        self.assertEqual(self.trail(recent), [])
+        self.assertEqual(self.trail(linked), [])
+
+    def test_care_context_failed_with_its_auth_points_at_the_invalidation(self):
+        self.auth()
+        link_care_contexts(self.patient, self.health_facility)
+
+        self.receive_link_token(
+            abhaAddress="ravi@sbx",
+            error={"code": "ABDM-1207", "message": "Demographic details mismatch"},
+        )
+
+        row = CareContext.objects.get()
+        self.assertEqual(row.status, CareContextStatus.FAILED)
+        self.assertEqual(
+            self.trail(row), [(QUEUED, COMPLETED), (AUTH_INVALIDATED, COMPLETED)]
+        )
+
+    def test_care_context_dropped_for_its_record_points_at_the_removal(self):
+        auth = self.auth_with_token()
+        row = self.ledger_row(
+            f"v2::file_upload::{uuid()}",
+            HealthInformationType.RECORD_ARTIFACT,
+            status=CareContextStatus.PENDING,
+            abha_auth=auth,
+        )
+
+        send_pending_care_contexts(auth, user=self.user)
+
+        self.assertFalse(CareContext.objects.exists())
+        self.assertEqual(self.posts(LINK_CARE_CONTEXT), [])
+        # the trail of a row outlives it
+        self.assertEqual(self.trail(row), [(RECORD_REMOVED, COMPLETED)])
+        self.assertEqual(Transaction.objects.get().created_by, self.user)
 
 
 class OptOutTests(LinkingTestBase):
@@ -997,6 +1182,61 @@ class LinkedCareContextChangeTests(LinkingTestBase):
         self.save(self.encounter, status=StatusChoices.entered_in_error.value)
         self.assertEqual(len(self.posts(LINK_CONTEXT_NOTIFY)), 2)
 
+    def test_change_notification_is_on_the_trail_and_settled_by_its_callback(self):
+        prescription = self.prescription_of(self.medication_request())
+        row = self.ledger_row(prescription, HealthInformationType.PRESCRIPTION)
+
+        def notify():
+            notify_care_context_updated(self.patient, self.health_facility, prescription)
+            return self.posts(LINK_CONTEXT_NOTIFY)[-1].kwargs["headers"]["REQUEST-ID"]
+
+        def callback(request_id, **body):
+            for _ in range(2):  # ABDM repeats callbacks
+                handle_links_context_on_notify(
+                    {"response": {"requestId": request_id}, **body}, {}
+                )
+
+        taken, not_taken = notify(), notify()
+        self.assertEqual(
+            self.trail(row), [(RECORDS_ADDED, INITIATED), (RECORDS_ADDED, INITIATED)]
+        )
+        self.assertEqual(
+            list(
+                row.transactions.order_by("carecontexttransaction__id").values_list(
+                    "reference_id", flat=True
+                )
+            ),
+            [taken, not_taken],
+        )
+
+        callback(taken, acknowledgement={"status": "SUCCESS"})
+        with self.assertLogs("abdm.service.linking", level="WARNING"):
+            callback(not_taken, error={"code": "ABDM-1024", "message": "Unavailable"})
+
+        self.assertEqual(
+            self.trail(row), [(RECORDS_ADDED, COMPLETED), (RECORDS_ADDED, FAILED)]
+        )
+
+    def test_record_type_change_is_on_the_trail_whether_or_not_abdm_takes_it(self):
+        row = self.ledger_row(self.reference, HealthInformationType.OP_CONSULTATION)
+        refused = MagicMock(status_code=400)
+        refused.json.return_value = {
+            "error": {"code": "ABDM-1006", "message": "No links found"}
+        }
+
+        self.gateway.post.side_effect = [refused]
+        self.save(self.encounter, encounter_class=ClassChoices.imp.value)
+        self.gateway.post.side_effect = None
+        # back to the type it is linked as, which there is nothing to tell of
+        self.save(self.encounter, encounter_class=ClassChoices.amb.value)
+        self.save(self.encounter, encounter_class=ClassChoices.emer.value)
+
+        row.refresh_from_db()
+        self.assertEqual(row.hi_type, HealthInformationType.DISCHARGE_SUMMARY)
+        self.assertEqual(
+            self.trail(row), [(TYPE_CHANGED, FAILED), (TYPE_CHANGED, INITIATED)]
+        )
+
     def test_encounter_is_linked_as_the_record_type_of_its_class_when_sent(self):
         self.auth()
         link_care_contexts(self.patient, self.health_facility)
@@ -1332,4 +1572,11 @@ class UserInitiatedLinkingTests(LinkingTestBase):
                 "care_contexts": [reference],
                 "hf_id": "HIP_A",
             },
+        )
+        # the link points at each confirmation that named it
+        self.assertEqual(list(audit.care_contexts.all()), [row])
+        self.assertEqual(self.trail(row), [(LINK, COMPLETED), (LINK, COMPLETED)])
+        self.assertEqual(
+            row.transactions.order_by("carecontexttransaction__id").first().reference_id,
+            row.request_id,
         )

@@ -13,6 +13,7 @@ import jwt
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from abdm.extensions import linking_opted_out
@@ -21,12 +22,15 @@ from abdm.models import (
     AbhaAuthInvalidationReason,
     AbhaNumber,
     CareContext,
+    CareContextChange,
     CareContextStatus,
     CareContextVia,
     HealthFacility,
     Transaction,
     TransactionStatus,
     TransactionType,
+    attach_transaction,
+    record_ledger_change,
 )
 from abdm.models.abha_auth import normalize_abha_address
 from abdm.service.abha import invalidate_auths, latest_valid_auth, valid_auths
@@ -268,7 +272,11 @@ def _linkable_care_contexts(patient, health_facility, care_contexts: list) -> li
     return list(linkable.values())
 
 
-def _take_reference(auth: AbhaAuth, patient: Patient, care_context: dict):
+def _take_reference(
+    auth: AbhaAuth, patient: Patient, care_context: dict
+) -> CareContext | None:
+    """The row a care context is queued to be linked in, or None when the
+    reference is taken already."""
     # the unique constraint counts soft-deleted rows too
     row, created = CareContext._base_manager.get_or_create(  # noqa: SLF001
         health_facility=auth.health_facility,
@@ -282,8 +290,10 @@ def _take_reference(auth: AbhaAuth, patient: Patient, care_context: dict):
             "via": CareContextVia.HIP_INITIATED,
         },
     )
-    if created or (not row.deleted and row.status in ACTIVE_STATUSES):
-        return
+    if created:
+        return row
+    if not row.deleted and row.status in ACTIVE_STATUSES:
+        return None
 
     # a link that failed earlier, or was dropped, is taken over by this auth
     row.patient = patient
@@ -295,6 +305,7 @@ def _take_reference(auth: AbhaAuth, patient: Patient, care_context: dict):
     row.legacy = False
     row.deleted = False
     row.save()
+    return row
 
 
 def link_care_contexts(
@@ -342,8 +353,13 @@ def link_care_contexts(
         return
 
     with transaction.atomic():
-        for care_context in care_contexts:
+        queued = [
             _take_reference(auth, patient, care_context)
+            for care_context in care_contexts
+        ]
+        record_ledger_change(
+            [row.id for row in queued if row], CareContextChange.QUEUED, user=user
+        )
 
     # also sends what an earlier attempt left pending under this auth
     send_pending_care_contexts(auth, user=user)
@@ -493,6 +509,7 @@ def _settle_duplicate_link_request(
 def _send_link_request(auth: AbhaAuth, link_token: str, rows: list, user) -> bool:
     """Send one link request. Returns False when the link token was refused."""
     care_contexts = []
+    removed = []
     for row in list(rows):
         care_context = _care_context_dict(row.reference)
         if care_context:
@@ -507,6 +524,9 @@ def _send_link_request(auth: AbhaAuth, link_token: str, rows: list, user) -> boo
         # the record is gone or no longer shareable, so there is nothing to link
         row.delete()
         rows.remove(row)
+        removed.append(row.id)
+
+    record_ledger_change(removed, CareContextChange.RECORD_REMOVED, user=user)
 
     if not rows:
         return True
@@ -515,7 +535,7 @@ def _send_link_request(auth: AbhaAuth, link_token: str, rows: list, user) -> boo
     batch = CareContext.objects.filter(id__in=[row.id for row in rows])
     batch.update(request_id=request_id)
 
-    _, first_attempt = Transaction.objects.update_or_create(
+    link_request, first_attempt = Transaction.objects.update_or_create(
         reference_id=request_id,
         defaults={"status": TransactionStatus.INITIATED},
         create_defaults={
@@ -532,6 +552,7 @@ def _send_link_request(auth: AbhaAuth, link_token: str, rows: list, user) -> boo
             "created_by": user,
         },
     )
+    attach_transaction(link_request, [row.id for row in rows])
 
     try:
         GatewayService.link__carecontext(
@@ -576,10 +597,10 @@ def _send_link_request(auth: AbhaAuth, link_token: str, rows: list, user) -> boo
     return True
 
 
-def _send_lock(auth: AbhaAuth) -> Lock:
+def _send_lock(auth_id: int) -> Lock:
     # two workers sending the same care contexts would each make a link request,
     # and ABDM refuses the second as a duplicate
-    return Lock(SEND_LOCK_KEY.format(auth_id=auth.pk), timeout=SEND_LOCK_TIMEOUT)
+    return Lock(SEND_LOCK_KEY.format(auth_id=auth_id), timeout=SEND_LOCK_TIMEOUT)
 
 
 def send_pending_care_contexts(auth: AbhaAuth, user=None):
@@ -591,7 +612,7 @@ def send_pending_care_contexts(auth: AbhaAuth, user=None):
     if auth.invalidated_at or not auth.abha_address:
         return
 
-    lock = _send_lock(auth)
+    lock = _send_lock(auth.pk)
     try:
         lock.acquire()
     except ObjectLocked:
@@ -710,7 +731,7 @@ def _settle_already_linked(request_id: str, rows):
         audit.update(status=TransactionStatus.FAILED)
         return
 
-    lock = _send_lock(auth)
+    lock = _send_lock(auth.pk)
     lock.acquire()
     try:
         rows.update(
@@ -766,7 +787,9 @@ def complete_link_request(request_id: str, error: dict | None = None):
     )
 
 
-def _notify_linked_care_context(row: CareContext, hi_type: str) -> bool:
+def _notify_linked_care_context(
+    row: CareContext, hi_type: str, reason: CareContextChange
+) -> bool:
     """Tell ABDM that a linked care context changed, for the address and the
     facility it was linked under. Returns False when ABDM refused to be told."""
     request_id = uuid()
@@ -774,6 +797,13 @@ def _notify_linked_care_context(row: CareContext, hi_type: str) -> bool:
         CARE_CONTEXT_NOTIFY_REQUEST_KEY.format(request_id=request_id),
         str(row.external_id),
         timeout=NOTIFY_REQUEST_TTL,
+    )
+    # settled by the callback of the notification, which carries its request id
+    record_ledger_change(
+        [row.id],
+        reason,
+        reference_id=request_id,
+        status=TransactionStatus.INITIATED,
     )
 
     try:
@@ -788,6 +818,7 @@ def _notify_linked_care_context(row: CareContext, hi_type: str) -> bool:
             }
         )
     except ABDMAPIException as exception:
+        _settle_care_context_notification(request_id, TransactionStatus.FAILED)
         logger.warning(
             "ABDM refused the change notification of care context %s with %s",
             row.external_id,
@@ -796,6 +827,12 @@ def _notify_linked_care_context(row: CareContext, hi_type: str) -> bool:
         return False
 
     return True
+
+
+def _settle_care_context_notification(request_id: str, status: TransactionStatus):
+    Transaction.objects.filter(
+        reference_id=request_id, type=TransactionType.UPDATE_CARE_CONTEXT
+    ).update(status=status, modified_date=timezone.now())
 
 
 def _linked_care_contexts(patient, health_facility, reference: str):
@@ -817,7 +854,7 @@ def notify_care_context_updated(
         return
 
     for row in _linked_care_contexts(patient, health_facility, reference):
-        _notify_linked_care_context(row, row.hi_type)
+        _notify_linked_care_context(row, row.hi_type, CareContextChange.RECORDS_ADDED)
 
 
 def sync_linked_record_type(encounter: Encounter):
@@ -833,7 +870,9 @@ def sync_linked_record_type(encounter: Encounter):
     ).exclude(hi_type=care_context["hi_type"])
 
     for row in rows:
-        if _notify_linked_care_context(row, care_context["hi_type"]):
+        if _notify_linked_care_context(
+            row, care_context["hi_type"], CareContextChange.RECORD_TYPE_CHANGED
+        ):
             row.hi_type = care_context["hi_type"]
             row.save(update_fields=["hi_type", "modified_date"])
 
@@ -842,6 +881,12 @@ def complete_care_context_notification(
     request_id: str | None, error: dict | None = None
 ):
     """Record the outcome ABDM reported for a care context change notification."""
+    if request_id:
+        _settle_care_context_notification(
+            request_id,
+            TransactionStatus.FAILED if error else TransactionStatus.COMPLETED,
+        )
+
     if not error:
         return
 
@@ -871,13 +916,25 @@ def requeue_care_contexts() -> list[int]:
     )
     now = timezone.now()
 
-    sendable.filter(status=CareContextStatus.FAILED).update(
-        status=CareContextStatus.PENDING, request_id=None, modified_date=now
-    )
-    sendable.filter(
-        status=CareContextStatus.REQUESTED,
-        modified_date__lt=now - STALE_LINK_REQUEST_AGE,
-    ).update(status=CareContextStatus.PENDING, request_id=None, modified_date=now)
+    with transaction.atomic():
+        # locked, so that what is requeued is what the transaction says was
+        requeued = list(
+            CareContext.objects.select_for_update()
+            .filter(
+                id__in=sendable.filter(
+                    Q(status=CareContextStatus.FAILED)
+                    | Q(
+                        status=CareContextStatus.REQUESTED,
+                        modified_date__lt=now - STALE_LINK_REQUEST_AGE,
+                    )
+                ).values("id")
+            )
+            .values_list("id", flat=True)
+        )
+        CareContext.objects.filter(id__in=requeued).update(
+            status=CareContextStatus.PENDING, request_id=None, modified_date=now
+        )
+        record_ledger_change(requeued, CareContextChange.REQUEUED)
 
     return list(
         sendable.filter(status=CareContextStatus.PENDING)
@@ -893,8 +950,10 @@ def record_user_initiated_links(
     """Record the care contexts a patient linked from their PHR app.
 
     They are linked to the address the patient asked with. No auth is involved.
+    Returns their rows in the ledger.
     """
     abha_address = normalize_abha_address(abha_address)
+    rows = []
 
     with transaction.atomic():
         for care_context in care_contexts:
@@ -913,6 +972,7 @@ def record_user_initiated_links(
                 reference=care_context["reference"],
                 defaults=link,
             )
+            rows.append(row)
             if created or (
                 not row.deleted and row.status == CareContextStatus.LINKED
             ):
@@ -924,8 +984,56 @@ def record_user_initiated_links(
             row.deleted = False
             row.save()
 
+    return rows
 
-def record_consented_link(consent, reference: str):
+
+def _settle_consented_link(row: CareContext, exchange: Transaction):
+    """Settle as linked a care context a consent names under its own address,
+    while its link request is not sent, not answered, or was refused: ABDM
+    raises consent for what it holds linked.
+
+    Left as it is while the care contexts of its auth are being sent, and while
+    others wait on the link request it went out in: the answer to that request
+    is read by how many care contexts still wait on it.
+    """
+    lock = _send_lock(row.abha_auth_id) if row.abha_auth_id else None
+    if lock:
+        try:
+            lock.acquire()
+        except ObjectLocked:
+            return
+
+    try:
+        with transaction.atomic():
+            row = (
+                CareContext.objects.select_for_update()
+                .filter(pk=row.pk, legacy=False)
+                .exclude(status=CareContextStatus.LINKED)
+                .first()
+            )
+            if not row:
+                return
+
+            if (
+                row.request_id
+                and CareContext.objects.filter(
+                    request_id=row.request_id,
+                    status__in=[CareContextStatus.PENDING, CareContextStatus.REQUESTED],
+                )
+                .exclude(pk=row.pk)
+                .exists()
+            ):
+                return
+
+            row.status = CareContextStatus.LINKED
+            row.save(update_fields=["status", "modified_date"])
+            attach_transaction(exchange, [row.id])
+    finally:
+        if lock:
+            lock.release()
+
+
+def record_consented_link(consent, reference: str, exchange: Transaction):
     """Record a link that ABDM holds and the ledger does not, as a consent names it.
 
     ABDM links a care context to an ABHA address and raises consent against that
@@ -934,20 +1042,32 @@ def record_consented_link(consent, reference: str):
     as one linked from here does.
 
     Called for a care context that is a record of the consent's patient at the
-    consent's facility. Nothing is recorded when the ledger holds a link for it
-    already. A backfilled row is not one: its address proves nothing.
+    consent's facility. Where the ledger holds a link for it already, nothing is
+    recorded: a link under the consent's address that is not yet linked is
+    settled instead. A backfilled row is not a link: its address proves nothing.
+
+    ``exchange`` is the transaction of the transfer the consent is served by.
+    What is recorded or settled here is attached to it.
     """
     if not (
         consent.patient_id and consent.health_facility_id and consent.abha_address
     ):
         return
 
-    if CareContext.objects.filter(
+    links = CareContext.objects.filter(
         health_facility_id=consent.health_facility_id,
         patient_id=consent.patient_id,
         reference=reference,
         legacy=False,
-    ).exists():
+    )
+    if links.exists():
+        unsettled = (
+            links.filter(abha_address=consent.abha_address)
+            .exclude(status=CareContextStatus.LINKED)
+            .first()
+        )
+        if unsettled:
+            _settle_consented_link(unsettled, exchange)
         return
 
     care_context = _care_context_dict(reference)
@@ -970,11 +1090,14 @@ def record_consented_link(consent, reference: str):
         defaults=link,
     )
 
-    if created or not (row.deleted or row.legacy):
-        return
+    if not created:
+        if not (row.deleted or row.legacy):
+            return
 
-    for field, value in link.items():
-        setattr(row, field, value)
-    row.legacy = False
-    row.deleted = False
-    row.save()
+        for field, value in link.items():
+            setattr(row, field, value)
+        row.legacy = False
+        row.deleted = False
+        row.save()
+
+    attach_transaction(exchange, [row.id])
