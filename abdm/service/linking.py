@@ -417,9 +417,9 @@ def request_link_token(auth: AbhaAuth) -> bool:
     return True
 
 
-def _care_context_dict(row: CareContext) -> dict | None:
+def _care_context_dict(reference: str) -> dict | None:
     try:
-        return care_context_dict_from_reference_id(row.reference)
+        return care_context_dict_from_reference_id(reference)
     except (ValidationError, ValueError):
         return None
 
@@ -494,7 +494,7 @@ def _send_link_request(auth: AbhaAuth, link_token: str, rows: list, user) -> boo
     """Send one link request. Returns False when the link token was refused."""
     care_contexts = []
     for row in list(rows):
-        care_context = _care_context_dict(row)
+        care_context = _care_context_dict(row.reference)
         if care_context:
             care_contexts.append(care_context)
             # the ledger holds the record type ABDM is told, which for an
@@ -923,3 +923,58 @@ def record_user_initiated_links(
             row.legacy = False
             row.deleted = False
             row.save()
+
+
+def record_consented_link(consent, reference: str):
+    """Record a link that ABDM holds and the ledger does not, as a consent names it.
+
+    ABDM links a care context to an ABHA address and raises consent against that
+    address, so a consent that names a care context says it is linked to the
+    address of the consent. Once recorded, the record goes to that address only,
+    as one linked from here does.
+
+    Called for a care context that is a record of the consent's patient at the
+    consent's facility. Nothing is recorded when the ledger holds a link for it
+    already. A backfilled row is not one: its address proves nothing.
+    """
+    if not (
+        consent.patient_id and consent.health_facility_id and consent.abha_address
+    ):
+        return
+
+    if CareContext.objects.filter(
+        health_facility_id=consent.health_facility_id,
+        patient_id=consent.patient_id,
+        reference=reference,
+        legacy=False,
+    ).exists():
+        return
+
+    care_context = _care_context_dict(reference)
+    if not care_context:
+        return
+
+    link = {
+        "patient_id": consent.patient_id,
+        "abha_auth": None,
+        "hi_type": care_context["hi_type"],
+        "status": CareContextStatus.LINKED,
+        "via": CareContextVia.CONSENT_ARTEFACT,
+        "request_id": None,
+    }
+
+    row, created = CareContext._base_manager.get_or_create(  # noqa: SLF001
+        health_facility_id=consent.health_facility_id,
+        abha_address=consent.abha_address,
+        reference=reference,
+        defaults=link,
+    )
+
+    if created or not (row.deleted or row.legacy):
+        return
+
+    for field, value in link.items():
+        setattr(row, field, value)
+    row.legacy = False
+    row.deleted = False
+    row.save()

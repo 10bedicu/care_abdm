@@ -14,6 +14,7 @@ class CareContextStatus(models.TextChoices):
 class CareContextVia(models.TextChoices):
     HIP_INITIATED = "hip_initiated"
     USER_INITIATED = "user_initiated"
+    CONSENT_ARTEFACT = "consent_artefact"
 
 
 class CareContext(BaseModel):

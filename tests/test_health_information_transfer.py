@@ -1,7 +1,12 @@
 from datetime import timedelta
 from unittest.mock import MagicMock, patch
 
-from abdm.models import HealthInformationType
+from abdm.models import (
+    CareContext,
+    CareContextStatus,
+    CareContextVia,
+    HealthInformationType,
+)
 from abdm.service.helper import ABDMAPIException
 from abdm.service.v3.gateway import (
     GatewayService,
@@ -192,6 +197,171 @@ class HealthInformationTransferTests(CareAPITestBase):
             result["errored_care_context_references"],
             [c["careContextReference"] for c in refused],
         )
+
+    def patient_at_a_health_facility(self):
+        user = self.create_super_user()
+        self.facility = self.create_facility(user)
+        self.health_facility = baker.make(
+            "abdm.HealthFacility", facility=self.facility, hf_id="HIP_A"
+        )
+        self.organization = self.create_facility_organization(self.facility)
+        self.patient = self.create_patient()
+
+    def record(self, **kwargs):
+        encounter = self.create_encounter(
+            self.patient,
+            self.facility,
+            self.organization,
+            **{"encounter_class": ClassChoices.amb.value, **kwargs},
+        )
+        return {
+            "patientReference": str(self.patient.external_id),
+            "careContextReference": f"v2::encounter::{encounter.external_id}",
+        }
+
+    def link(self, care_context, abha_address, **kwargs):
+        return baker.make(
+            CareContext,
+            health_facility=self.health_facility,
+            patient=self.patient,
+            abha_address=abha_address,
+            reference=care_context["careContextReference"],
+            hi_type=HealthInformationType.OP_CONSULTATION,
+            **kwargs,
+        )
+
+    def links(self, care_context):
+        return CareContext.objects.filter(
+            reference=care_context["careContextReference"]
+        )
+
+    def share(self, abha_address, *care_contexts):
+        """Transfer the records of a consent granted from an ABHA address."""
+        self.consent = baker.make(
+            "abdm.ConsentArtefact",
+            health_facility=self.health_facility,
+            patient=self.patient,
+            abha_address=abha_address,
+            care_contexts=list(care_contexts),
+            hi_types=[HealthInformationType.OP_CONSULTATION],
+        )
+        result, entries = self.transfer(
+            lambda reference, bundle: bundle, check_ownership=True
+        )
+        return result, [entry["careContextReference"] for entry in entries]
+
+    def test_record_shared_without_a_link_in_the_ledger_is_recorded_as_linked(self):
+        self.patient_at_a_health_facility()
+        record = self.record()
+
+        self.share("ravi@sbx", record)
+        # sharing it again does not record it twice
+        self.share("ravi@sbx", record)
+
+        row = self.links(record).get()
+        self.assertEqual(row.health_facility, self.health_facility)
+        self.assertEqual(row.patient, self.patient)
+        self.assertEqual(row.abha_address, "ravi@sbx")
+        self.assertEqual(row.hi_type, HealthInformationType.OP_CONSULTATION)
+        self.assertEqual(row.status, CareContextStatus.LINKED)
+        self.assertEqual(row.via, CareContextVia.CONSENT_ARTEFACT)
+        self.assertIsNone(row.abha_auth)
+        self.assertFalse(row.legacy)
+
+    def test_record_recorded_from_a_consent_is_kept_to_its_address(self):
+        self.patient_at_a_health_facility()
+        record, other = self.record(), self.record()
+        self.share("ravi@sbx", record)
+
+        result, shared = self.share("second@sbx", record, other)
+
+        self.assertEqual(shared, [other["careContextReference"]])
+        self.assertEqual(
+            result["errored_care_context_references"],
+            [record["careContextReference"]],
+        )
+        self.assertEqual(
+            list(self.links(record).values_list("abha_address", flat=True)),
+            ["ravi@sbx"],
+        )
+
+    def test_backfilled_link_gives_way_to_the_address_of_a_consent(self):
+        self.patient_at_a_health_facility()
+        elsewhere, here = self.record(), self.record()
+        self.link(elsewhere, "overwritten@sbx", legacy=True)
+        self.link(
+            here,
+            "ravi@sbx",
+            legacy=True,
+            status=CareContextStatus.PENDING,
+            request_id="before-the-ledger",
+        )
+
+        self.share("ravi@sbx", elsewhere, here)
+
+        self.assertEqual(
+            sorted(self.links(elsewhere).values_list("abha_address", "legacy")),
+            [("overwritten@sbx", True), ("ravi@sbx", False)],
+        )
+        row = self.links(here).get()
+        self.assertEqual(row.status, CareContextStatus.LINKED)
+        self.assertEqual(row.via, CareContextVia.CONSENT_ARTEFACT)
+        self.assertIsNone(row.request_id)
+        self.assertFalse(row.legacy)
+
+    def test_link_that_was_dropped_is_recorded_again(self):
+        self.patient_at_a_health_facility()
+        record = self.record()
+        self.link(record, "ravi@sbx", deleted=True)
+
+        self.share("ravi@sbx", record)
+
+        row = self.links(record).get()
+        self.assertEqual(row.status, CareContextStatus.LINKED)
+        self.assertEqual(row.via, CareContextVia.CONSENT_ARTEFACT)
+
+    def test_link_in_the_ledger_is_left_as_it_is(self):
+        self.patient_at_a_health_facility()
+        record = self.record()
+        self.link(record, "ravi@sbx", request_id="sent")
+
+        _, shared = self.share("ravi@sbx", record)
+
+        self.assertEqual(shared, [record["careContextReference"]])
+        row = self.links(record).get()
+        self.assertEqual(row.status, CareContextStatus.PENDING)
+        self.assertEqual(row.via, CareContextVia.HIP_INITIATED)
+        self.assertEqual(row.request_id, "sent")
+
+    def test_refused_care_context_is_not_recorded(self):
+        self.patient_at_a_health_facility()
+        record, opted_out = self.record(), self.record(extensions=OPTED_OUT)
+
+        self.share("ravi@sbx", record, opted_out)
+
+        self.assertTrue(self.links(record).exists())
+        self.assertFalse(self.links(opted_out).exists())
+
+    def test_consent_without_an_address_records_nothing(self):
+        self.patient_at_a_health_facility()
+        record = self.record()
+
+        _, shared = self.share("", record)
+
+        self.assertEqual(shared, [record["careContextReference"]])
+        self.assertFalse(self.links(record).exists())
+
+    def test_record_is_shared_when_its_link_cannot_be_recorded(self):
+        self.patient_at_a_health_facility()
+        record = self.record()
+
+        with patch(
+            "abdm.service.linking.record_consented_link", side_effect=RuntimeError
+        ):
+            _, shared = self.share("ravi@sbx", record)
+
+        self.assertEqual(shared, [record["careContextReference"]])
+        self.assertFalse(self.links(record).exists())
 
     def notify(self, status, errored, notifier_type="HIP", skipped=()):
         with patch.object(GatewayService.request, "post") as post:

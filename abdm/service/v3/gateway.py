@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import requests
+from django.db import transaction
 from django.db.models import Q
 
 from abdm.extensions import linking_opted_out
@@ -235,7 +236,7 @@ def _care_context_belongs_to_consent(care_context: dict, consent) -> bool:
     if not record or record.opted_out:
         return False
 
-    # a link we made ourselves says which address the record went to; backfilled
+    # a link in the ledger says which address the record went to; backfilled
     # rows carry whatever address was stored at the time, so they prove nothing
     links = CareContext.objects.filter(
         health_facility=consent.health_facility,
@@ -246,6 +247,21 @@ def _care_context_belongs_to_consent(care_context: dict, consent) -> bool:
     return (
         not links.exists() or links.filter(abha_address=consent.abha_address).exists()
     )
+
+
+def _record_consented_link(consent, reference: str):
+    """Keep the ledger to a care context that is about to be shared. The ledger
+    is kept as records are shared, it is not a condition of sharing them."""
+    from abdm.service.linking import record_consented_link
+
+    try:
+        with transaction.atomic():
+            record_consented_link(consent, reference)
+    except Exception:
+        logger.exception(
+            "ABDM_DEBUG__DATA_FLOW__HEALTH_INFORMATION__TRANSFER :: Failed to record the link of care context %s",
+            reference,
+        )
 
 
 def _grouped_care_contexts(patient, care_contexts: list[dict]) -> list[dict]:
@@ -729,6 +745,8 @@ class GatewayService:
                     care_context.get("careContextReference")
                 )
                 continue
+
+            _record_consented_link(consent, care_context.get("careContextReference"))
 
             try:
                 fhir_data = _care_context_fhir_bundle(

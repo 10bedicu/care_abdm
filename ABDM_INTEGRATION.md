@@ -252,9 +252,11 @@ invalidated) of a record at a facility is the one in use there.
 The ledger of care contexts linked, or being linked, at a facility.
 
 - `health_facility`, `patient`, `abha_address`, `abha_auth` (null for links the
-  patient made from a PHR app), `reference` (`v2::<model>::<id>`), `hi_type`.
+  patient made from a PHR app and for links recorded from a consent),
+  `reference` (`v2::<model>::<id>`), `hi_type`.
 - `status`: `pending` → `requested` → `linked`, or `failed`.
-- `via`: `hip_initiated` or `user_initiated`.
+- `via`: `hip_initiated`, `user_initiated`, or `consent_artefact` for a link
+  ABDM held and the ledger did not, recorded when a consent named it.
 - `request_id` — the `REQUEST-ID` of the link call, matched by the callback.
 - `legacy` — backfilled from `Transaction` history; its address is the one
   stored at the time of the upgrade, not necessarily the one linked to.
@@ -520,6 +522,13 @@ The `Request` class is the single outbound HTTP wrapper:
   encounter's class makes it another record type, in which case
   `CareContext.hi_type` is updated too.
 - `record_user_initiated_links(...)` — links a patient made from a PHR app.
+- `record_consented_link(consent, reference)` — called as a record is shared
+  under a consent. ABDM links a care context to an ABHA address and raises
+  consent against that address, so a consent naming a record the ledger holds
+  no link for says it is linked to the consent's address: it is recorded as
+  `linked`, `via` `consent_artefact`. A `legacy` row does not count as a link
+  the ledger holds, and one under the consent's address is taken over. A
+  consent with no address stored records nothing.
 
 #### `GatewayService` — [abdm/service/v3/gateway.py](abdm/service/v3/gateway.py)
 
@@ -543,7 +552,10 @@ The largest service (~2k LOC). Key method groups:
   - **`data_flow__health_information__transfer()`** — for each consented care
     context, checks that it is a record of the artefact's patient at the
     artefact's facility (and, where the ledger has a link for it, linked to the
-    artefact's address), resolves the EMR row, builds the matching FHIR record via `Fhir()`,
+    artefact's address). Where the ledger has none, the link is recorded under
+    the artefact's address (`record_consented_link`), so the record is kept to
+    that address from then on; failing to record it does not stop the transfer.
+    It then resolves the EMR row, builds the matching FHIR record via `Fhir()`,
     encrypts it (ECDH + AES-256-GCM), and POSTs to the requester's URL; records an
     `EXCHANGE_DATA` transaction.
   - `..._hip__on_request()`, `..._notify()`.
