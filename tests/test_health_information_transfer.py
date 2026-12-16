@@ -39,9 +39,17 @@ BAD = "v2::invoice::bad"
 OPTED_OUT = {"abdm": {"link_records": False}}
 
 
+PUBLIC_ADDRESS = [(2, 1, 6, "", ("93.184.215.14", 443))]
+
+
 class HealthInformationTransferTests(CareAPITestBase):
     def setUp(self):
         super().setUp()
+        resolver = patch(
+            "abdm.utils.push_url.socket.getaddrinfo", return_value=PUBLIC_ADDRESS
+        )
+        resolver.start()
+        self.addCleanup(resolver.stop)
         self.last_month = {
             "from": care_now() - timedelta(days=30),
             "to": care_now() + timedelta(days=1),
@@ -69,7 +77,7 @@ class HealthInformationTransferTests(CareAPITestBase):
             return build(care_context["careContextReference"], bundle)
 
         with (
-            patch("abdm.service.v3.gateway.Cipher", return_value=cipher),
+            patch("abdm.service.v3.gateway.Cipher", return_value=cipher) as cipher_class,
             patch("abdm.service.v3.gateway.Request") as request,
             patch("abdm.service.v3.gateway.requests.post") as post,
             patch(
@@ -89,6 +97,7 @@ class HealthInformationTransferTests(CareAPITestBase):
             post.return_value.ok = pushed
             post.return_value.text = "The HIU did not take it"
             self.post = post
+            self.cipher_class = cipher_class
             result = GatewayService.data_flow__health_information__transfer(
                 {
                     "transaction_id": transaction_id,
@@ -101,7 +110,39 @@ class HealthInformationTransferTests(CareAPITestBase):
                     "key_material__nonce": "nonce",
                 }
             )
-        return result, post.call_args.kwargs["json"]["entries"]
+        return result, [
+            entry
+            for call in post.call_args_list
+            for entry in call.kwargs["json"]["entries"]
+        ]
+
+    def test_each_record_goes_in_its_own_page_under_its_own_key(self):
+        self.transfer(lambda reference, bundle: bundle)
+
+        pages = [call.kwargs["json"] for call in self.post.call_args_list]
+        self.assertEqual([page["pageNumber"] for page in pages], [1, 2])
+        self.assertEqual({page["pageCount"] for page in pages}, {2})
+        self.assertEqual([len(page["entries"]) for page in pages], [1, 1])
+        self.assertEqual(self.cipher_class.call_count, 2)
+
+    def test_push_url_on_a_private_network_is_refused(self):
+        with (
+            patch(
+                "abdm.utils.push_url.socket.getaddrinfo",
+                return_value=[(2, 1, 6, "", ("10.0.0.5", 443))],
+            ),
+            patch("abdm.service.v3.gateway.requests.post") as post,
+            self.assertRaises(ABDMAPIException),
+        ):
+            GatewayService.data_flow__health_information__transfer(
+                {
+                    "transaction_id": str(uuid4()),
+                    "consent": self.consent,
+                    "date_range": self.last_month,
+                    "url": "https://hiu.example/push",
+                }
+            )
+        post.assert_not_called()
 
     def test_failing_care_context_does_not_abort_transfer(self):
         def build(reference, bundle):
