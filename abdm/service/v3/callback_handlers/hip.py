@@ -1,4 +1,6 @@
+import hmac
 import logging
+import secrets
 from datetime import datetime
 from uuid import UUID
 
@@ -43,8 +45,13 @@ from care.emr.resources.patient.spec import GenderChoices
 from care.emr.resources.patient_identifier.default_expression_evaluator import (
     evaluate_patient_instance_default_values,
 )
+from care.utils.sms import send_text_message
 
 logger = logging.getLogger(__name__)
+
+DISCOVERED_PATIENT_CACHE_KEY = "abdm_user_initiated_discovery__"
+LINK_OTP_TTL = 5 * 60  # matches the communicationExpiry sent in link on-init
+LINK_OTP_MAX_ATTEMPTS = 3
 
 
 def handle_token_on_generate_token(validated_data: dict, headers: dict):
@@ -147,6 +154,14 @@ def handle_patient_care_context_discover(validated_data: dict, headers: dict):
         hf_id=headers.get("X-HIP-ID")
     ).first()
 
+    if patient:
+        # link init may only name the patient this discovery matched
+        cache.set(
+            DISCOVERED_PATIENT_CACHE_KEY + str(validated_data.get("transactionId")),
+            str(patient.external_id),
+            LINK_OTP_TTL * 3,
+        )
+
     GatewayService.user_initiated_linking__patient__care_context__on_discover(
         {
             "transaction_id": str(validated_data.get("transactionId")),
@@ -170,19 +185,38 @@ def handle_link_care_context_init(validated_data: dict, headers: dict):
         for context in patient.get("careContexts", [])
     ]
 
+    transaction_id = str(validated_data.get("transactionId"))
+    patient_id = validated_data.get("patient", [{}])[0].get("referenceNumber")
+    if not patient_id or cache.get(
+        DISCOVERED_PATIENT_CACHE_KEY + transaction_id
+    ) != str(patient_id):
+        raise CallbackProcessingError(
+            f"Link init for transaction {transaction_id} names a patient its discovery did not match"
+        )
+
+    patient = Patient.objects.filter(external_id=patient_id).first()
+    if not patient or not patient.phone_number:
+        raise CallbackProcessingError(
+            f"No phone number to send the link OTP to for transaction {transaction_id}"
+        )
+
+    otp = f"{secrets.randbelow(10**6):06d}"
     reference_id = uuid()
     cache.set(
         "abdm_user_initiated_linking__" + reference_id,
         {
             "reference_id": reference_id,
-            # TODO: generate OTP and send it to the patient
-            "otp": "000000",
+            "otp": otp,
+            "attempts": 0,
             "abha_address": validated_data.get("abhaAddress"),
-            "patient_id": validated_data.get("patient", [{}])[0].get(
-                "referenceNumber"
-            ),
+            "patient_id": patient_id,
             "care_contexts": care_contexts,
         },
+        LINK_OTP_TTL,
+    )
+    send_text_message(
+        content=f"{otp} is your OTP to link your health records with your ABHA. It is valid for {LINK_OTP_TTL // 60} minutes. Do not share it with anyone.",
+        recipients=[patient.phone_number],
     )
 
     GatewayService.user_initiated_linking__link__care_context__on_init(
@@ -203,7 +237,16 @@ def handle_link_care_context_confirm(validated_data: dict, headers: dict):
             f"Reference ID: {link_ref_number} not found in cache"
         )
 
-    if cached_data.get("otp") != validated_data.get("confirmation").get("token"):
+    cache_key = "abdm_user_initiated_linking__" + link_ref_number
+    token = str(validated_data.get("confirmation").get("token") or "")
+    if cached_data.get("attempts", 0) >= LINK_OTP_MAX_ATTEMPTS or not (
+        hmac.compare_digest(token, str(cached_data.get("otp", "")))
+    ):
+        cached_data["attempts"] = cached_data.get("attempts", 0) + 1
+        if cached_data["attempts"] >= LINK_OTP_MAX_ATTEMPTS:
+            cache.delete(cache_key)
+        else:
+            cache.set(cache_key, cached_data, LINK_OTP_TTL)
         raise CallbackProcessingError(
             f"Invalid OTP for Reference ID: {link_ref_number}"
         )
