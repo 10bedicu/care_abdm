@@ -26,6 +26,7 @@ from abdm.utils.callback import store_and_enqueue_callback, without_personal_dat
 from abdm.utils.token import get_scan_and_share_token_by_token_number
 from care.emr.resources.patient.spec import PatientRetrieveSpec
 from care.facility.models.facility import Facility
+from care.security.authorization import AuthorizationController
 
 logger = logging.getLogger(__name__)
 
@@ -67,7 +68,9 @@ class HIPViewSet(GenericViewSet):
             )
 
         facility = Facility.objects.filter(external_id=facility_id).first()
-        if not facility:
+        if not facility or not AuthorizationController.call(
+            "can_list_token_on_facility", request.user, facility
+        ):
             return Response(
                 {"detail": "Facility not found"},
                 status=status.HTTP_404_NOT_FOUND,
@@ -77,7 +80,9 @@ class HIPViewSet(GenericViewSet):
             token_number=token_number, facility=facility
         )
 
-        if not token:
+        if not token or not AuthorizationController.call(
+            "can_view_patient_obj", request.user, token.patient
+        ):
             return Response(
                 {"detail": "Token not found"},
                 status=status.HTTP_404_NOT_FOUND,
@@ -118,8 +123,7 @@ class HIPCallbackViewSet(GenericViewSet):
             serializer.is_valid(raise_exception=True)
         except Exception as exception:
             logger.warning(
-                f"Validation failed for request data: {request.data}, "
-                f"Path: {request.path}, Method: {request.method}, "
+                f"Validation failed for Path: {request.path}, Method: {request.method}, "
                 f"Error details: {exception!s}"
             )
 

@@ -23,6 +23,7 @@ class AbhaNumberAdmin(admin.ModelAdmin):
         "mobile",
     )
     search_fields = ("abha_number", "auths__abha_address", "name", "mobile")
+    exclude = ("access_token", "refresh_token")
 
     @admin.action(description="Delete selected ABHA number and consent records")
     def delete_abdm_records(self, request, queryset):
@@ -125,7 +126,11 @@ class CareContextAdmin(admin.ModelAdmin):
     inlines = (CareContextTransactionInline,)
 
 
-admin.site.register(ConsentArtefact)
+@admin.register(ConsentArtefact)
+class ConsentArtefactAdmin(admin.ModelAdmin):
+    exclude = ("key_material_private_key",)
+
+
 admin.site.register(ConsentRequest)
 admin.site.register(Transaction)
 admin.site.register(HealthFacility)
