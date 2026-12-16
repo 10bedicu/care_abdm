@@ -39,6 +39,8 @@ class ConsentRequestSerializer(serializers.ModelSerializer):
     class Meta:
         model = ConsentRequest
         exclude = ("deleted", "external_id", "abha_auth")
+        # set by ABDM and the consent manager, never by the requester
+        read_only_fields = ("consent_id", "status", "hip", "hiu")
         # the patient and the facility of a request come from its encounter
         extra_kwargs = {"encounter": {"required": True, "allow_null": False}}
 
