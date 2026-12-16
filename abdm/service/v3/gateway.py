@@ -28,6 +28,7 @@ from abdm.service.helper import (
     uuid,
 )
 from abdm.service.request import Request
+from abdm.utils.push_url import validated_push_url
 from abdm.service.v3.types.gateway import (
     ConsentFetchBody,
     ConsentFetchResponse,
@@ -805,17 +806,9 @@ class GatewayService:
         consent,
         exchange: Transaction,
     ) -> DataFlowHealthInformationTransferResponse:
-        cipher = Cipher(
-            external_public_key=data.get("key_material__public_key"),
-            external_nonce=data.get("key_material__nonce"),
-        )
-        cipher.generate_key_pair()
+        url = validated_push_url(data.get("url", ""))
 
-        logger.info(
-            f"ABDM_DEBUG__DATA_FLOW__HEALTH_INFORMATION__TRANSFER :: Consent: {consent.__dict__}"
-        )
-
-        entries = []
+        pages = []
         errored_care_context_references = []
         skipped_care_context_references = []
         for care_context in consent.care_contexts:
@@ -854,64 +847,70 @@ class GatewayService:
                 )
                 continue
 
-            logger.info(
-                f"ABDM_DEBUG__DATA_FLOW__HEALTH_INFORMATION__TRANSFER :: FHIR Data: {fhir_data.json()}"
+            pages.append((care_context.get("careContextReference"), fhir_data.json()))
+
+        if not pages:
+            raise ABDMAPIException(
+                detail="No health information could be generated for the requested care contexts"
             )
-
-            encrypted_data = cipher.encrypt(fhir_data.json())["data"]
-            entry = {
-                "content": encrypted_data,
-                "media": "application/fhir+json",
-                "checksum": "",  # TODO: look into generating checksum
-                "careContextReference": care_context.get("careContextReference"),
-            }
-            entries.append(entry)
-
-        logger.info(
-            f"ABDM_DEBUG__DATA_FLOW__HEALTH_INFORMATION__TRANSFER :: Entries: {entries}"
-        )
 
         # before the push, so that a push that fails still says what it held
         _attach_shared_care_contexts(
-            consent, [entry["careContextReference"] for entry in entries], exchange
+            consent, [reference for reference, _ in pages], exchange
         )
 
-        payload = {
-            "pageNumber": 1,
-            "pageCount": 1,
-            "transactionId": data.get("transaction_id"),
-            "entries": entries,
-            "keyMaterial": {
-                "cryptoAlg": data.get("key_material__crypto_algorithm"),
-                "curve": data.get("key_material__curve"),
-                "dhPublicKey": {
-                    "expiry": (datetime.now(UTC) + timedelta(days=2)).strftime(
-                        "%Y-%m-%dT%H:%M:%S.000Z"
-                    ),
-                    "parameters": "Curve25519/32byte random key",
-                    "keyValue": cipher.key_to_share,
-                },
-                "nonce": cipher.internal_nonce,
-            },
-        }
-
-        auth_header = Request("").auth_header()
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json",
-            **auth_header,
+            **Request("").auth_header(),
         }
 
-        path = data.get("url", "")
-        response = requests.post(
-            path,
-            json=payload,
-            headers=headers,
-            timeout=20,
-        )
+        # one entry a page, each under its own key pair and nonce: the key and
+        # IV come from the key material, which a page carries only once
+        for page_number, (reference, content) in enumerate(pages, start=1):
+            cipher = Cipher(
+                external_public_key=data.get("key_material__public_key"),
+                external_nonce=data.get("key_material__nonce"),
+            )
+            encrypted_data = cipher.encrypt(content)["data"]
+            payload = {
+                "pageNumber": page_number,
+                "pageCount": len(pages),
+                "transactionId": data.get("transaction_id"),
+                "entries": [
+                    {
+                        "content": encrypted_data,
+                        "media": "application/fhir+json",
+                        "checksum": "",  # TODO: look into generating checksum
+                        "careContextReference": reference,
+                    }
+                ],
+                "keyMaterial": {
+                    "cryptoAlg": data.get("key_material__crypto_algorithm"),
+                    "curve": data.get("key_material__curve"),
+                    "dhPublicKey": {
+                        "expiry": (datetime.now(UTC) + timedelta(days=2)).strftime(
+                            "%Y-%m-%dT%H:%M:%S.000Z"
+                        ),
+                        "parameters": "Curve25519/32byte random key",
+                        "keyValue": cipher.key_to_share,
+                    },
+                    "nonce": cipher.internal_nonce,
+                },
+            }
 
-        if not response.ok:
-            raise ABDMAPIException(detail=GatewayService.handle_error(response.text))
+            response = requests.post(
+                url,
+                json=payload,
+                headers=headers,
+                timeout=20,
+                allow_redirects=False,
+            )
+
+            if not response.ok:
+                raise ABDMAPIException(
+                    detail=GatewayService.handle_error(response.text)
+                )
 
         return {
             "errored_care_context_references": errored_care_context_references,
