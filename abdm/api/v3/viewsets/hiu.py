@@ -27,8 +27,16 @@ from abdm.models import AbhaNumber, CallbackType, ConsentArtefact, ConsentReques
 from abdm.service.abha import health_facility_for_facility, latest_valid_auth
 from abdm.service.v3.gateway import GatewayService
 from abdm.utils.callback import store_and_enqueue_callback
+from care.security.authorization import AuthorizationController
 
 logger = logging.getLogger(__name__)
+
+
+def can_act_on_consent(user, consent_request) -> bool:
+    encounter = consent_request.encounter if consent_request else None
+    return bool(encounter) and AuthorizationController.call(
+        "can_view_encounter_clinical_data", user, encounter
+    )
 
 
 @extend_schema(tags=["ABDM: HIU"])
@@ -60,11 +68,18 @@ class HIUViewSet(GenericViewSet):
         validated_data = self.validate_request(request)
 
         health_facility = health_facility_for_facility(validated_data.get("facility"))
-        abha_auth = latest_valid_auth(
-            AbhaNumber.objects.filter(
-                patient__external_id=validated_data.get("patient")
-            ).first(),
-            health_facility,
+        abha_number = (
+            AbhaNumber.objects.filter(patient__external_id=validated_data.get("patient"))
+            .select_related("patient")
+            .first()
+        )
+        abha_auth = (
+            latest_valid_auth(abha_number, health_facility)
+            if abha_number
+            and AuthorizationController.call(
+                "can_view_patient_obj", request.user, abha_number.patient
+            )
+            else None
         )
 
         if not abha_auth:
@@ -97,7 +112,7 @@ class HIUViewSet(GenericViewSet):
             external_id=validated_data.get("consent_request")
         ).first()
 
-        if not consent:
+        if not can_act_on_consent(request.user, consent):
             return Response(
                 {"detail": "No Consent Request Found"},
                 status=status.HTTP_404_NOT_FOUND,
@@ -118,10 +133,14 @@ class HIUViewSet(GenericViewSet):
     def consent__fetch(self, request):
         validated_data = self.validate_request(request)
 
-        artefacts = ConsentArtefact.objects.filter(
-            Q(external_id=validated_data.get("consent_artefact"))
-            | Q(consent_request__external_id=validated_data.get("consent_request"))
-        )
+        artefacts = [
+            artefact
+            for artefact in ConsentArtefact.objects.filter(
+                Q(external_id=validated_data.get("consent_artefact"))
+                | Q(consent_request__external_id=validated_data.get("consent_request"))
+            ).select_related("consent_request__encounter")
+            if can_act_on_consent(request.user, artefact.consent_request)
+        ]
 
         if len(artefacts) == 0:
             return Response(
@@ -145,11 +164,17 @@ class HIUViewSet(GenericViewSet):
     def data_flow__health_information__request(self, request):
         validated_data = self.validate_request(request)
 
-        artefact = ConsentArtefact.objects.filter(
-            external_id=validated_data.get("consent_artefact")
-        ).first()
+        artefact = (
+            ConsentArtefact.objects.filter(
+                external_id=validated_data.get("consent_artefact")
+            )
+            .select_related("consent_request__encounter")
+            .first()
+        )
 
-        if not artefact:
+        if not artefact or not can_act_on_consent(
+            request.user, artefact.consent_request
+        ):
             return Response(
                 {"detail": "No Consent Artefact Found"},
                 status=status.HTTP_404_NOT_FOUND,
@@ -194,8 +219,7 @@ class HIUCallbackViewSet(GenericViewSet):
             serializer.is_valid(raise_exception=True)
         except Exception as exception:
             logger.warning(
-                f"Validation failed for request data: {request.data}, "
-                f"Path: {request.path}, Method: {request.method}, "
+                f"Validation failed for Path: {request.path}, Method: {request.method}, "
                 f"Error details: {exception!s}"
             )
 
