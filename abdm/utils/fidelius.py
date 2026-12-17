@@ -30,6 +30,16 @@ BC25519 = curve.Curve(
 )
 
 
+COORDINATE_SIZE = 32
+NONCE_SIZE = 32
+TAG_SIZE = 16
+COFACTOR = 8
+# Java Bouncy Castle X509 prefix for a BC25519 public key, up to the 0x04 point marker
+X509_PREFIX = base64.b64decode(
+    "MIIBMTCB6gYHKoZIzj0CATCB3gIBATArBgcqhkjOPQEBAiB/////////////////////////////////////////7TBEBCAqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqYSRShRAQge0Je0Je0Je0Je0Je0Je0Je0Je0Je0Je0JgtenHcQyGQEQQQqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq0kWiCuGaG4oIa04B7dLHdI0UySPU1+bXxhsinpxaJ+ztPZAiAQAAAAAAAAAAAAAAAAAAAAFN753qL3nNZYEmMaXPXT7QIBCANCAAQ="
+)
+
+
 @dataclass(frozen=True)
 class KeyMaterial:
     private_key: str
@@ -59,14 +69,14 @@ class KeyMaterial:
 
     @classmethod
     def encode_private_key_to_base64(cls, key: int):
-        return base64.b64encode(
-            key.to_bytes((key.bit_length() + 7) // 8, byteorder="big")
-        ).decode("utf-8")
+        return base64.b64encode(key.to_bytes(COORDINATE_SIZE, byteorder="big")).decode(
+            "utf-8"
+        )
 
     @classmethod
     def encode_public_key_to_base64(cls, key: Point):
-        x_bytes = key.x.to_bytes((key.x.bit_length() + 7) // 8, byteorder="big")
-        y_bytes = key.y.to_bytes((key.y.bit_length() + 7) // 8, byteorder="big")
+        x_bytes = key.x.to_bytes(COORDINATE_SIZE, byteorder="big")
+        y_bytes = key.y.to_bytes(COORDINATE_SIZE, byteorder="big")
         return base64.b64encode(
             # 04 indicates uncompressed form
             b"\x04"
@@ -77,12 +87,9 @@ class KeyMaterial:
     @classmethod
     def encode_x509_public_key_to_base64(cls, key: Point):
         # Adds Java Bouncy Castle X509 format prefix
-        fixed_prefix_b64 = "MIIBMTCB6gYHKoZIzj0CATCB3gIBATArBgcqhkjOPQEBAiB/////////////////////////////////////////7TBEBCAqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqYSRShRAQge0Je0Je0Je0Je0Je0Je0Je0Je0Je0Je0JgtenHcQyGQEQQQqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq0kWiCuGaG4oIa04B7dLHdI0UySPU1+bXxhsinpxaJ+ztPZAiAQAAAAAAAAAAAAAAAAAAAAFN753qL3nNZYEmMaXPXT7QIBCANCAAQ="
-        x_bytes = key.x.to_bytes((key.x.bit_length() + 7) // 8, byteorder="big")
-        y_bytes = key.y.to_bytes((key.y.bit_length() + 7) // 8, byteorder="big")
-        return base64.b64encode(
-            base64.b64decode(fixed_prefix_b64) + x_bytes + y_bytes
-        ).decode("utf-8")
+        x_bytes = key.x.to_bytes(COORDINATE_SIZE, byteorder="big")
+        y_bytes = key.y.to_bytes(COORDINATE_SIZE, byteorder="big")
+        return base64.b64encode(X509_PREFIX + x_bytes + y_bytes).decode("utf-8")
 
     @classmethod
     def generate_base64_nonce(cls):
@@ -121,13 +128,9 @@ class CryptoController:
 
     @classmethod
     def encrypt(cls, encryption_request: EncryptionRequest):
-        sender_nonce = base64.b64decode(encryption_request.sender_nonce)
-        requester_nonce = base64.b64decode(encryption_request.requester_nonce)
-
-        # Calculate IV and salt from nonces
-        xor_of_nonces = bytes(a ^ b for a, b in zip(sender_nonce, requester_nonce))
-        iv = xor_of_nonces[-12:]
-        salt = xor_of_nonces[:20]
+        iv, salt = cls.iv_and_salt(
+            encryption_request.sender_nonce, encryption_request.requester_nonce
+        )
 
         shared_secret = cls.compute_shared_secret(
             encryption_request.sender_private_key,
@@ -142,25 +145,36 @@ class CryptoController:
 
     @classmethod
     def decrypt(cls, decryption_request: DecryptionRequest):
-        sender_nonce = base64.b64decode(decryption_request.sender_nonce)
-        requester_nonce = base64.b64decode(decryption_request.requester_nonce)
-
-        # Calculate IV and salt from nonces
-        xor_of_nonces = bytes(a ^ b for a, b in zip(sender_nonce, requester_nonce))
-        iv = xor_of_nonces[-12:]
-        salt = xor_of_nonces[:20]
+        iv, salt = cls.iv_and_salt(
+            decryption_request.sender_nonce, decryption_request.requester_nonce
+        )
 
         shared_secret = cls.compute_shared_secret(
             decryption_request.requester_private_key,
             decryption_request.sender_public_key,
         )
         aes_encryption_key = cls.sha256_hkdf(salt, shared_secret, 32)
-        encrypted_string = base64.b64decode(decryption_request.encrypted_data)[:-16]
+        encrypted_data = base64.b64decode(decryption_request.encrypted_data)
+        if len(encrypted_data) < TAG_SIZE:
+            raise ValueError("Encrypted data is shorter than its tag")
 
         cipher = AES.new(aes_encryption_key, AES.MODE_GCM, iv)
-        decrypted_string = cipher.decrypt(encrypted_string)
+        # raises ValueError when the data or the tag was altered
+        decrypted_string = cipher.decrypt_and_verify(
+            encrypted_data[:-TAG_SIZE], encrypted_data[-TAG_SIZE:]
+        )
 
         return decrypted_string.decode("utf-8")
+
+    @classmethod
+    def iv_and_salt(cls, sender_nonce: str, requester_nonce: str):
+        sender_nonce = base64.b64decode(sender_nonce)
+        requester_nonce = base64.b64decode(requester_nonce)
+        if len(sender_nonce) != NONCE_SIZE or len(requester_nonce) != NONCE_SIZE:
+            raise ValueError(f"Nonces must be {NONCE_SIZE} bytes")
+
+        xor_of_nonces = bytes(a ^ b for a, b in zip(sender_nonce, requester_nonce))
+        return xor_of_nonces[-12:], xor_of_nonces[:20]
 
     @classmethod
     def decode_base64_to_private_key(cls, encoded_key) -> int:
@@ -176,12 +190,20 @@ class CryptoController:
                 raise ValueError("Invalid public key format")
             x_bytes = key_bytes[1:33]  # 32 bytes for x-coordinate
             y_bytes = key_bytes[33:]  # 32 bytes for y-coordinate
-        else:  # Assumes x509 format
+        elif key_bytes.startswith(X509_PREFIX) and len(key_bytes) == len(
+            X509_PREFIX
+        ) + 2 * COORDINATE_SIZE:
             x_bytes = key_bytes[-64:-32]
             y_bytes = key_bytes[-32:]
+        else:
+            raise ValueError("Invalid public key format")
         x = int.from_bytes(x_bytes, byteorder="big")
         y = int.from_bytes(y_bytes, byteorder="big")
-        return Point(x, y, curve=BC25519)
+        # Point raises ValueError for a point that is not on the curve
+        point = Point(x, y, curve=BC25519)
+        if (COFACTOR * point).x == 0 and (COFACTOR * point).y == 0:  # identity
+            raise ValueError("Public key is of small order")
+        return point
 
     @classmethod
     def compute_shared_secret(cls, sender_private_key, requester_public_key):

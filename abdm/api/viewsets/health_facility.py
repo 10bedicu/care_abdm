@@ -4,7 +4,7 @@ from celery import shared_task
 from django.core.exceptions import ValidationError as DjangoValidationError
 from drf_spectacular.utils import extend_schema
 from rest_framework.decorators import action
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.mixins import (
     CreateModelMixin,
     ListModelMixin,
@@ -20,6 +20,7 @@ from abdm.models import HealthFacility
 from abdm.service.v3.facility import FacilityService
 from abdm.settings import plugin_settings as settings
 from care.emr.models.organization import FacilityOrganizationUser
+from care.security.authorization import AuthorizationController
 
 
 def _mark_registered(health_facility: HealthFacility, hf_id: str):
@@ -103,6 +104,7 @@ class HealthFacilityViewSet(
 
     @action(detail=True, methods=["POST"])
     def register_service(self, request, facility__external_id):
+        self.authorize_facility(self.get_object().facility)
         [registered, error] = register_health_facility_as_service(facility__external_id)
 
         if error:
@@ -110,11 +112,25 @@ class HealthFacilityViewSet(
 
         return Response({"registered": registered})
 
+    def authorize_facility(self, facility):
+        if not AuthorizationController.call(
+            "can_update_facility_obj", self.request.user, facility
+        ):
+            raise PermissionDenied(
+                "You do not have permission to manage this facility's ABDM registration"
+            )
+
     def perform_create(self, serializer):
+        self.authorize_facility(serializer.validated_data["facility"])
         instance = serializer.save()
         register_health_facility_as_service.delay(instance.facility.external_id)
 
     def perform_update(self, serializer):
+        self.authorize_facility(serializer.instance.facility)
+        if serializer.validated_data.get("facility", serializer.instance.facility) != (
+            serializer.instance.facility
+        ):
+            raise ValidationError({"facility": "The facility cannot be changed"})
         serializer.validated_data["registered"] = False
         try:
             instance = serializer.save()

@@ -75,15 +75,35 @@ class ABDMAuthentication(JWTAuthentication):
         try:
             return self.decode(token, self.gateway_jwk(url))
         except jwt.InvalidTokenError:
-            # a rotated key would otherwise fail every callback until the TTL expires
+            # a rotated key would otherwise fail every callback until the TTL
+            # expires; at most one refetch a minute, so bad tokens cannot make
+            # every request a call to ABDM
+            if not cache.add(f"{JWK_CACHE_KEY_PREFIX}__refetch__{url}", 1, 60):
+                raise
             logger.info("ABDM token failed against cached JWK, refetching")
             return self.decode(token, self.gateway_jwk(url, use_cache=False))
 
     def decode(self, token, jwk):
         public_key = jwt.algorithms.RSAAlgorithm.from_jwk(json.dumps(jwk))
-        return jwt.decode(
-            token, key=public_key, audience="account", algorithms=["RS256"]
+        claims = jwt.decode(
+            token,
+            key=public_key,
+            audience="account",
+            algorithms=["RS256"],
+            options={"require": ["exp", "iat"]},
+            leeway=30,
         )
+
+        allowed = {
+            client_id.strip()
+            for client_id in settings.ABDM_GATEWAY_CLIENT_IDS.split(",")
+            if client_id.strip()
+        }
+        client_id = claims.get("clientId") or claims.get("azp")
+        if allowed and client_id not in allowed:
+            raise jwt.InvalidTokenError("Token was not issued to the ABDM gateway")
+
+        return claims
 
     def authenticate_header(self, request):
         return "Bearer"
@@ -100,14 +120,15 @@ class ABDMAuthentication(JWTAuthentication):
         return self.get_user(validated_token), validated_token
 
     def get_jwt_token(self, token):
-        return token.replace("Bearer", "").replace(" ", "")
+        scheme, _, value = token.strip().partition(" ")
+        return value.strip() if scheme.lower() == "bearer" else token.strip()
 
     def get_validated_token(self, url, token):
         try:
             return self.open_id_authenticate(url, token)
         except Exception as e:
             logger.error(f"Error validating ABDM authorization token: {e}")
-            raise InvalidToken({"detail": f"Invalid Authorization token: {e}"})
+            raise InvalidToken({"detail": "Invalid Authorization token"}) from e
 
     def get_user(self, validated_token):
         return get_or_create_abdm_user()

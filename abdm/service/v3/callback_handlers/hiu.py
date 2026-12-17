@@ -236,6 +236,10 @@ def handle_health_information_transfer(validated_data: dict, headers: dict):
         },
     )
 
+    # an HIP may split a transfer over pages; it is received once the last one is
+    if (validated_data.get("pageNumber") or 1) < (validated_data.get("pageCount") or 1):
+        return
+
     GatewayService.data_flow__health_information__notify(
         {
             "consent": artefact,

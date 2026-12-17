@@ -4,6 +4,7 @@ from django.db.models import Q
 from django_filters import rest_framework as filters
 from drf_spectacular.utils import extend_schema
 from rest_framework import status
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.mixins import ListModelMixin, RetrieveModelMixin
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -16,6 +17,7 @@ from abdm.models.consent import ConsentRequest
 from abdm.service.abha import health_facility_for_facility, latest_valid_auth
 from abdm.service.v3.gateway import GatewayService
 from care.emr.models.organization import FacilityOrganizationUser
+from care.security.authorization import AuthorizationController
 from config.auth_views import CaptchaRequiredException
 from config.ratelimit import USER_READABLE_RATE_LIMIT_TIME, ratelimit
 
@@ -75,6 +77,12 @@ class ConsentViewSet(GenericViewSet, ListModelMixin, RetrieveModelMixin):
         serializer.is_valid(raise_exception=True)
 
         encounter = serializer.validated_data["encounter"]
+        if not AuthorizationController.call(
+            "can_view_encounter_clinical_data", request.user, encounter
+        ):
+            raise PermissionDenied(
+                "You do not have permission to request records for this encounter"
+            )
         health_facility = health_facility_for_facility(encounter.facility.external_id)
 
         # a consent request is raised against the ABHA address the patient last

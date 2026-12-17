@@ -33,6 +33,7 @@ from abdm.service.linking import (
 )
 from abdm.service.v3.callback_handlers import CallbackProcessingError
 from abdm.service.v3.callback_handlers.hip import (
+    DISCOVERED_PATIENT_CACHE_KEY,
     handle_link_care_context_confirm,
     handle_link_care_context_init,
     handle_link_on_carecontext,
@@ -78,6 +79,7 @@ ALREADY_LINKED = {
 DUPLICATE_LINK_REQUEST = {"code": "ABDM-9999", "message": "Duplicate HIP link request"}
 ON_DISCOVER = "/user-initiated-linking/v3/patient/care-context/on-discover"
 ON_INIT = "/user-initiated-linking/v3/link/care-context/on-init"
+HIP_HANDLERS = "abdm.service.v3.callback_handlers.hip"
 ON_CONFIRM = "/user-initiated-linking/v3/link/care-context/on-confirm"
 
 # what a transaction on the trail of a care context is, and how it stands
@@ -1571,34 +1573,81 @@ class UserInitiatedLinkingTests(LinkingTestBase):
             offered, {self.reference, f"v2::encounter::{unlinked.external_id}"}
         )
 
+    def link_init(self, patient, references, transaction_id=None, discovered=None):
+        """Link init after a discovery that matched ``discovered`` (the patient by
+        default), returning the link reference and the OTP texted to the patient."""
+        transaction_id = transaction_id or uuid()
+        cache.set(
+            DISCOVERED_PATIENT_CACHE_KEY + transaction_id,
+            str((discovered or patient).external_id),
+        )
+        with patch(f"{HIP_HANDLERS}.send_text_message") as send_text_message:
+            handle_link_care_context_init(
+                {
+                    "transactionId": transaction_id,
+                    "abhaAddress": "Walkin@sbx",
+                    "patient": [
+                        {
+                            "referenceNumber": str(patient.external_id),
+                            "careContexts": [
+                                {"referenceNumber": reference}
+                                for reference in references
+                            ],
+                            "hiType": HealthInformationType.OP_CONSULTATION,
+                            "count": len(references),
+                        }
+                    ],
+                },
+                {"REQUEST-ID": uuid()},
+            )
+        link_reference = self.posts(ON_INIT)[-1].args[1]["link"]["referenceNumber"]
+        [call] = send_text_message.call_args_list
+        self.assertEqual(call.kwargs["recipients"], [patient.phone_number])
+        otp = call.kwargs["content"][:6]
+        return link_reference, otp
+
+    def confirm(self, link_reference, otp):
+        handle_link_care_context_confirm(
+            {"confirmation": {"linkRefNumber": link_reference, "token": otp}},
+            {"REQUEST-ID": uuid(), "X-HIP-ID": "HIP_A"},
+        )
+
+    def test_link_init_for_a_patient_discovery_did_not_match_is_refused(self):
+        patient = self.create_patient(phone_number="+919999999990")
+        other = self.create_patient(phone_number="+919999999991")
+        reference = f"v2::encounter::{self.completed_encounter(patient=other).external_id}"
+
+        with self.assertRaises(CallbackProcessingError):
+            self.link_init(other, [reference], discovered=patient)
+
+        self.assertEqual(self.posts(ON_INIT), [])
+
+    def test_link_otp_is_random_and_wrong_guesses_end_the_link(self):
+        patient = self.create_patient(phone_number="+919999999990")
+        reference = f"v2::encounter::{self.completed_encounter(patient=patient).external_id}"
+        link_reference, otp = self.link_init(patient, [reference])
+        self.assertRegex(otp, r"^\d{6}$")
+        wrong = f"{(int(otp) + 1) % 10**6:06d}"
+
+        for _ in range(3):
+            with self.assertRaises(CallbackProcessingError):
+                self.confirm(link_reference, wrong)
+
+        # the right OTP no longer works once the guesses are used up
+        with self.assertRaises(CallbackProcessingError):
+            self.confirm(link_reference, otp)
+        self.assertFalse(CareContext.objects.exists())
+
     def test_patient_without_abha_links_only_the_records_they_picked(self):
-        patient = self.create_patient()
+        patient = self.create_patient(phone_number="+919999999990")
         picked = self.completed_encounter(patient=patient)
         self.completed_encounter(patient=patient)
         reference = f"v2::encounter::{picked.external_id}"
 
-        handle_link_care_context_init(
-            {
-                "transactionId": uuid(),
-                "abhaAddress": "Walkin@sbx",
-                "patient": [
-                    {
-                        "referenceNumber": str(patient.external_id),
-                        "careContexts": [{"referenceNumber": reference}],
-                        "hiType": HealthInformationType.OP_CONSULTATION,
-                        "count": 1,
-                    }
-                ],
-            },
-            {"REQUEST-ID": uuid()},
-        )
-        link_reference = self.posts(ON_INIT)[0].args[1]["link"]["referenceNumber"]
+        link_reference, otp = self.link_init(patient, [reference])
 
         for _ in range(2):  # ABDM repeats callbacks
-            handle_link_care_context_confirm(
-                {"confirmation": {"linkRefNumber": link_reference, "token": "000000"}},
-                {"REQUEST-ID": uuid(), "X-HIP-ID": "HIP_A"},
-            )
+            self.confirm(link_reference, otp)
 
         row = CareContext.objects.get()
         self.assertEqual(row.reference, reference)
