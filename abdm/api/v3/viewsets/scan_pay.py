@@ -55,8 +55,7 @@ class ScanPayCallbackViewSet(GenericViewSet):
             serializer.is_valid(raise_exception=True)
         except Exception as exception:
             logger.warning(
-                f"Validation failed for request data: {request.data}, "
-                f"Path: {request.path}, Method: {request.method}, "
+                f"Validation failed for Path: {request.path}, Method: {request.method}, "
                 f"Error details: {exception!s}"
             )
 

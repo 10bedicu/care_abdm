@@ -251,7 +251,7 @@ class HealthIdViewSet(GenericViewSet):
         ).first()
 
         if not patient or not AuthorizationController.call(
-            "can_create_patient", self.request.user
+            "can_write_patient_obj", self.request.user, patient
         ):
             return Response(
                 {
