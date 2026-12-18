@@ -463,7 +463,8 @@ facility holding a valid auth for the record; any other facility gets a 404.
 
 User-facing HIP ops:
 - `POST v3/hip/link_care_context` — returns `202` (auto-linked, no manual step).
-- `GET v3/hip/patient/fetch-by-token?token=&facility_id=` — resolve a scan-and-share token.
+- `GET v3/hip/patient/fetch-by-token?token=&facility_id=` — resolve a scan-and-share token
+  to its patient; needs `can_list_token` in the facility, and no role on the patient.
 
 ABDM→CARE webhooks (`HIPCallbackViewSet`, `ABDMAuthentication`):
 `token/on_generate_token`, `link/on_carecontext`, `links/context/on-notify`,
