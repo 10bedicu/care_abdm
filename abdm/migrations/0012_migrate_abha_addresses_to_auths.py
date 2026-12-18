@@ -10,6 +10,7 @@ from uuid import UUID
 from django.db import migrations
 
 BATCH_SIZE = 1000
+PROGRESS_EVERY = 50  # batches
 
 LEGACY = "legacy"
 
@@ -38,6 +39,7 @@ def normalize(abha_address):
 
 def batched(queryset, *fields):
     last_pk = 0
+    batches = 0
     while True:
         batch = list(
             queryset.filter(pk__gt=last_pk)
@@ -48,6 +50,10 @@ def batched(queryset, *fields):
             return
         yield batch
         last_pk = batch[-1]["pk"]
+        batches += 1
+        # ponytail: plain progress print, so a long run is visibly not stuck
+        if batches % PROGRESS_EVERY == 0:
+            print(f"  {queryset.model._meta.db_table}: past id {last_pk}", flush=True)  # noqa: T201
 
 
 def as_uuid(value):
@@ -470,5 +476,8 @@ class Migration(migrations.Migration):
     ]
 
     operations = [
+        # fail with "lock timeout" instead of waiting silently behind a running
+        # app, and instead of queueing a table lock that stalls every query
+        migrations.RunSQL("SET LOCAL lock_timeout = '30s'", migrations.RunSQL.noop),
         migrations.RunPython(forwards, reverse_code=migrations.RunPython.noop),
     ]

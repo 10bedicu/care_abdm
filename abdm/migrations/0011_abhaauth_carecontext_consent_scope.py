@@ -14,6 +14,9 @@ class Migration(migrations.Migration):
     ]
 
     operations = [
+        # fail with "lock timeout" instead of waiting silently behind a running
+        # app, and instead of queueing a table lock that stalls every query
+        migrations.RunSQL("SET LOCAL lock_timeout = '30s'", migrations.RunSQL.noop),
         migrations.CreateModel(
             name='AbhaAuth',
             fields=[
