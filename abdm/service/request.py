@@ -117,8 +117,6 @@ class Request:
         headers = self.headers(headers, auth)
 
         logger.info(f"Making GET request to: {url}")
-        if params:
-            logger.debug(f"GET request params: {params}")
 
         response = requests.get(url, headers=headers, params=params, timeout=settings.ABDM_REQUEST_TIMEOUT)
 
@@ -141,8 +139,6 @@ class Request:
         headers = self.headers(headers, auth)
 
         logger.info(f"Making POST request to: {url}")
-        if data:
-            logger.debug(f"POST request data: {payload}")
 
         response = requests.post(url, data=payload, headers=headers, timeout=settings.ABDM_REQUEST_TIMEOUT)
 
@@ -167,12 +163,12 @@ class Request:
                 return parsed_json
             except json.JSONDecodeError as json_err:
                 logger.error(
-                    f"JSON Decode error: {json_err}, response text: {response.text}"
+                    f"JSON Decode error: {json_err}, response length: {len(response.text)}"
                 )
                 return {"error": response.text}
             except Exception as err:
                 logger.error(
-                    f"Unknown error while decoding json: {err}, response text: {response.text}"
+                    f"Unknown error while decoding json: {err}, response length: {len(response.text)}"
                 )
                 return {}
 

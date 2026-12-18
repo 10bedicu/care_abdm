@@ -121,11 +121,15 @@ DEFAULTS = {
     "ABDM_CM_ID": "sbx",
     "ABDM_BENEFIT_NAME": "",
     "ABDM_REQUEST_TIMEOUT": 30,
+    # comma separated clientId/azp values accepted on inbound callback tokens;
+    # empty accepts any token signed by the gateway for the "account" audience
+    "ABDM_GATEWAY_CLIENT_IDS": "",
     "ABDM_CALLBACK_RESPONSE_WINDOW": 30,
     "ABDM_ABHA_NUMBER_IDENTIFIER_SYSTEM_SYSTEM": "https://care.ohc.network/abha_number",
     "ABDM_ABHA_NUMBER_IDENTIFIER_SYSTEM_DISPLAY": "ABHA Number",
     "ABDM_SCAN_AND_SHARE_TOKEN_EXPIRY_TIME": 1800,
     "ABDM_ALLOW_UNVERIFIED_ABHA_ACCOUNT": True,
+    "ABDM_DEEP_LINK_SMS_ENABLED": True,
     "ABDM_SCAN_AND_PAY_PROVIDER": "razorpayx",
     "ABDM_SCAN_AND_PAY_POLLING_ENABLED": True,
     "ABDM_SCAN_AND_PAY_POLLING_INTERVAL": 30,

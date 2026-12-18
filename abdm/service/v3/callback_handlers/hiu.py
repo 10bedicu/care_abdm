@@ -60,6 +60,7 @@ def handle_consent_request_on_status(validated_data: dict, headers: dict):
                     external_id=artefact.get("id"),
                     consent_request=consent,
                     **consent.consent_details_dict(),
+                    **consent.artefact_scope_dict(),
                 )
 
             consent_artefact.status = consent_status
@@ -94,6 +95,7 @@ def handle_consent_request_notify(validated_data: dict, headers: dict):
                     external_id=artefact.get("id"),
                     consent_request=consent,
                     **consent.consent_details_dict(),
+                    **consent.artefact_scope_dict(),
                 )
 
             consent_artefact.status = consent_status
@@ -234,6 +236,10 @@ def handle_health_information_transfer(validated_data: dict, headers: dict):
         },
     )
 
+    # an HIP may split a transfer over pages; it is received once the last one is
+    if (validated_data.get("pageNumber") or 1) < (validated_data.get("pageCount") or 1):
+        return
+
     GatewayService.data_flow__health_information__notify(
         {
             "consent": artefact,
@@ -241,7 +247,7 @@ def handle_health_information_transfer(validated_data: dict, headers: dict):
             "transaction_id": str(artefact.transaction_id),
             "notifier__type": "HIU",
             "notifier__id": artefact.hiu,
-            "status": "TRANSFERRED",
+            "status": "RECEIVED",
             "hip_id": artefact.hip,
         }
     )

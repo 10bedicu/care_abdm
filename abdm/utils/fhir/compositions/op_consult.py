@@ -21,6 +21,16 @@ from care.emr.models.medication_statement import (
     MedicationStatement as MedicationStatementModel,
 )
 from care.emr.models.observation import Observation as ObservationModel
+from care.emr.resources.encounter.constants import StatusChoices
+from care.emr.resources.observation.spec import ObservationStatus
+
+
+def _composition_status(encounter: EncounterModel) -> str:
+    # a linked record cannot be withdrawn, so an encounter entered in error is
+    # still sent, marked as such
+    if encounter.status == StatusChoices.entered_in_error.value:
+        return "entered-in-error"
+    return "final"
 
 
 def _empty_reason():
@@ -40,7 +50,9 @@ class OPConsultCompositionMixin:
     def _op_consult_composition(self, encounter: EncounterModel, care_context_id: str):
         conditions = ConditionModel.objects.filter(encounter=encounter)
         observations = ObservationModel.objects.filter(encounter=encounter).exclude(
-            Q(main_code__isnull=True) | Q(main_code={})
+            Q(main_code__isnull=True)
+            | Q(main_code={})
+            | Q(status=ObservationStatus.entered_in_error.value)
         )
         allergies = AllergyIntoleranceModel.objects.filter(encounter=encounter)
         med_requests = MedicationRequestModel.objects.filter(encounter=encounter)
@@ -57,7 +69,7 @@ class OPConsultCompositionMixin:
                 ],
             ),
             identifier=Identifier(value=care_context_id),
-            status="final",
+            status=_composition_status(encounter),
             type=CodeableConcept(
                 coding=[
                     Coding(

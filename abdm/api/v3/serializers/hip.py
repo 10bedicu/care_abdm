@@ -1,15 +1,17 @@
-from datetime import UTC, datetime
+from datetime import UTC
 
 from rest_framework.serializers import (
     CharField,
     ChoiceField,
     DateTimeField,
+    DictField,
     FloatField,
     IntegerField,
     ListField,
     Serializer,
     URLField,
     UUIDField,
+    ValidationError,
 )
 
 from abdm.models import (
@@ -23,12 +25,27 @@ from abdm.settings import plugin_settings as settings
 
 
 class HipTokenOnGenerateTokenSerializer(Serializer):
+    class ErrorSerializer(Serializer):
+        code = CharField(max_length=50, required=False, allow_null=True)
+        message = CharField(max_length=1000, required=False, allow_null=True)
+
     class ResponseSerializer(Serializer):
         requestId = UUIDField(required=True)
 
-    abhaAddress = CharField(max_length=50, required=True)
-    linkToken = CharField(max_length=1000, required=True)
+    # a refusal carries an error in place of the token
+    abhaAddress = CharField(max_length=50, required=False, allow_null=True)
+    linkToken = CharField(max_length=1000, required=False, allow_null=True)
+    error = ErrorSerializer(required=False, allow_null=True)
     response = ResponseSerializer(required=True)
+
+    def validate(self, attrs):
+        if not attrs.get("error") and not (
+            attrs.get("abhaAddress") and attrs.get("linkToken")
+        ):
+            raise ValidationError(
+                {"linkToken": "Required with abhaAddress unless an error is reported"}
+            )
+        return attrs
 
 
 class LinkOnCarecontextSerializer(Serializer):
@@ -43,6 +60,36 @@ class LinkOnCarecontextSerializer(Serializer):
     status = CharField(max_length=1000, required=False)
     error = ErrorSerializer(required=False)
     response = ResponseSerializer(required=True)
+
+
+class HipOnNotifySerializer(Serializer):
+    # ABDM's page for this body is not confirmed against the sandbox, so nothing
+    # in it is required and what is not known is let through
+    class AcknowledgementSerializer(Serializer):
+        status = CharField(
+            max_length=50, required=False, allow_null=True, allow_blank=True
+        )
+
+    class ErrorSerializer(Serializer):
+        code = CharField(
+            max_length=50, required=False, allow_null=True, allow_blank=True
+        )
+        message = CharField(
+            max_length=1000, required=False, allow_null=True, allow_blank=True
+        )
+
+    acknowledgement = AcknowledgementSerializer(required=False, allow_null=True)
+    error = ErrorSerializer(required=False, allow_null=True)
+    # {"requestId": the REQUEST-ID of the call this answers}
+    response = DictField(required=False, allow_null=True)
+
+
+class LinksContextOnNotifySerializer(HipOnNotifySerializer):
+    pass
+
+
+class PatientsSmsOnNotifySerializer(HipOnNotifySerializer):
+    pass
 
 
 class HipPatientCareContextDiscoverSerializer(Serializer):
@@ -118,19 +165,16 @@ class ConsentRequestHipNotifySerializer(Serializer):
 
             class PermissionSerializer(Serializer):
                 class DateRangeSerializer(Serializer):
-                    fromTime = DateTimeField(source="from", required=True)
-                    toTime = DateTimeField(source="to", required=True)
+                    fromTime = DateTimeField(
+                        source="from", required=True, default_timezone=UTC
+                    )
+                    toTime = DateTimeField(
+                        source="to", required=True, default_timezone=UTC
+                    )
 
                     def to_internal_value(self, data):
                         return super().to_internal_value(
-                            {
-                                "fromTime": datetime.strptime(
-                                    data.get("from"), "%Y-%m-%dT%H:%M:%S.%fZ"
-                                ).replace(tzinfo=UTC),
-                                "toTime": datetime.strptime(
-                                    data.get("to"), "%Y-%m-%dT%H:%M:%S.%fZ"
-                                ).replace(tzinfo=UTC),
-                            }
+                            {"fromTime": data.get("from"), "toTime": data.get("to")}
                         )
 
                 class FrequencySerializer(Serializer):
@@ -140,6 +184,7 @@ class ConsentRequestHipNotifySerializer(Serializer):
 
                 accessMode = ChoiceField(choices=AccessMode.choices, required=True)
                 dateRange = DateRangeSerializer(required=True)
+                dataEraseAt = DateTimeField(required=True, default_timezone=UTC)
                 frequency = FrequencySerializer(required=True)
 
             schemaVersion = CharField(max_length=50, required=True)
@@ -158,8 +203,15 @@ class ConsentRequestHipNotifySerializer(Serializer):
 
         status = ChoiceField(choices=Status.choices, required=True)
         consentId = UUIDField(required=True)
-        consentDetail = ConsentDetailSerializer(required=True)
-        signature = CharField(max_length=500, required=True)
+        consentDetail = ConsentDetailSerializer(required=False)
+        signature = CharField(max_length=500, required=False, allow_null=True)
+
+        def validate(self, attrs):
+            if attrs.get("status") == Status.GRANTED and not attrs.get("consentDetail"):
+                raise ValidationError(
+                    {"consentDetail": "Required when the consent is granted"}
+                )
+            return attrs
 
     notification = NotificationSerializer(required=True)
 
@@ -170,19 +222,12 @@ class HipHealthInformationRequestSerializer(Serializer):
             id = UUIDField(required=True)
 
         class DateRangeSerializer(Serializer):
-            fromTime = DateTimeField(source="from", required=True)
-            toTime = DateTimeField(source="to", required=True)
+            fromTime = DateTimeField(source="from", required=True, default_timezone=UTC)
+            toTime = DateTimeField(source="to", required=True, default_timezone=UTC)
 
             def to_internal_value(self, data):
                 return super().to_internal_value(
-                    {
-                        "fromTime": datetime.strptime(
-                            data.get("from"), "%Y-%m-%dT%H:%M:%S.%fZ"
-                        ).replace(tzinfo=UTC),
-                        "toTime": datetime.strptime(
-                            data.get("to"), "%Y-%m-%dT%H:%M:%S.%fZ"
-                        ).replace(tzinfo=UTC),
-                    }
+                    {"fromTime": data.get("from"), "toTime": data.get("to")}
                 )
 
         class KeyMaterialSerializer(Serializer):

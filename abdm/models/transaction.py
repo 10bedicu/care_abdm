@@ -8,6 +8,7 @@ from abdm.models.json_schema.transaction import (
     LINK_CARE_CONTEXT,
     SCAN_AND_PAY,
     SCAN_AND_SHARE,
+    UPDATE_CARE_CONTEXT,
 )
 from care.users.models import User
 from care.utils.models.base import BaseModel
@@ -21,6 +22,8 @@ class TransactionType(models.IntegerChoices):
     EXCHANGE_DATA = 5
     ACCESS_DATA = 6  # tracks internal data access within care
     SCAN_AND_PAY = 7
+    # a change to the care context ledger that is not a link request of its own
+    UPDATE_CARE_CONTEXT = 8
 
 class TransactionStatus(models.IntegerChoices):
     INITIATED = 1
@@ -30,7 +33,7 @@ class TransactionStatus(models.IntegerChoices):
 
 class Transaction(BaseModel):
     reference_id = models.CharField(
-        max_length=100, null=False, blank=False
+        max_length=100, null=False, blank=False, db_index=True
     )  # unique id to reference the transaction (request_id / transaction_id from ABDM)
 
     type = models.SmallIntegerField(
@@ -59,6 +62,8 @@ class Transaction(BaseModel):
             validate(instance=self.meta_data, schema=EXCHANGE_DATA)
         elif self.type == TransactionType.SCAN_AND_PAY:
             validate(instance=self.meta_data, schema=SCAN_AND_PAY)
+        elif self.type == TransactionType.UPDATE_CARE_CONTEXT:
+            validate(instance=self.meta_data, schema=UPDATE_CARE_CONTEXT)
 
     def save(self, *args, **kwargs):
         self._validate_meta_data()
