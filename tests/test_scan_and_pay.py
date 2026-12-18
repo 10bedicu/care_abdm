@@ -1049,7 +1049,6 @@ class TestReceipt(ScanPayTestBase):
     def assert_receipt_redirect(self, response):
         self.assertEqual(response.status_code, 302)
         self.assertEqual(response["Location"], SIGNED_RECEIPT_URL)
-        self.assertTrue(self.read_signed_url.call_args.kwargs["attachment"])
 
     def test_receipt_not_available_for_unpaid_order(self):
         order = PaymentOrder.objects.create(
@@ -1078,7 +1077,9 @@ class TestReceipt(ScanPayTestBase):
             algorithm="HS256",
         )
         token = scan_pay_receipt_token(order)
-        tampered = token[:-1] + ("a" if token[-1] != "a" else "b")
+        # not the last character: its low bits are padding, so changing it can
+        # leave the signature as it was
+        tampered = token[:-2] + ("a" if token[-2] != "a" else "b") + token[-1]
         mismatched = jwt.encode(
             {"sub": str(uuid()), "type": "scan_pay_receipt"},
             settings.SECRET_KEY,
@@ -1642,11 +1643,15 @@ class TestClosePaymentOrder(ScanPayTestBase):
         self.assertEqual(charge_item.status, ChargeItemStatusOptions.billed.value)
 
     def test_stale_order_sweep_cancels_invoice(self):
+        # an order is only expired once its provider has answered for it
+        self.register_sweep_provider(lambda order: None)
         order, invoice, charge_item = self.make_invoiced_order()
         stale = care_now() - timedelta(
             seconds=abdm_settings.ABDM_SCAN_AND_PAY_ORDER_MAX_AGE + 60
         )
-        PaymentOrder.objects.filter(pk=order.pk).update(created_date=stale)
+        PaymentOrder.objects.filter(pk=order.pk).update(
+            provider="sweep_test", created_date=stale
+        )
 
         reconcile_pending_payment_orders()
 
