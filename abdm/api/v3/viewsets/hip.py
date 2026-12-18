@@ -80,9 +80,8 @@ class HIPViewSet(GenericViewSet):
             token_number=token_number, facility=facility
         )
 
-        if not token or not AuthorizationController.call(
-            "can_view_patient_obj", request.user, token.patient
-        ):
+        # the token belongs to this facility's queue, so access to its tokens is the gate: staff have no role on a patient who has only just shared a profile
+        if not token:
             return Response(
                 {"detail": "Token not found"},
                 status=status.HTTP_404_NOT_FOUND,

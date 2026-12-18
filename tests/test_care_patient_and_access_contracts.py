@@ -23,8 +23,11 @@ from care.emr.models.scheduling.schedule import SchedulableResource
 from care.emr.models.scheduling.token import Token, TokenCategory, TokenQueue
 from care.emr.resources.patient_identifier.spec import PatientIdentifierStatus
 from care.security.permissions.account import AccountPermissions
+from care.security.permissions.token import TokenPermissions
 from care.utils.lock import ObjectLocked
 from tests.test_scan_pay_orders import ORDERS_URL, ScanPayOrderTestBase
+
+FETCH_BY_TOKEN_URL = "/api/abdm/v3/hip/patient/fetch-by-token/"
 
 
 class CarePatientAndAccessContractTests(ScanPayOrderTestBase):
@@ -185,6 +188,26 @@ class CarePatientAndAccessContractTests(ScanPayOrderTestBase):
             first.number, self.facility
         )
         self.assertEqual(found.id, first.id)
+
+    def test_token_lookup_needs_only_token_access_in_the_facility(self):
+        with self.captureOnCommitCallbacks(execute=True):
+            token = token_utils.get_or_create_scan_and_share_token(
+                self.patient, self.facility
+            )
+        query = {"token": token.number, "facility_id": self.facility.external_id}
+
+        # a patient who has only just shared a profile has no role link to the staff
+        self.client.force_authenticate(
+            user=self.user_with(TokenPermissions.can_list_token.name)
+        )
+        found = self.client.get(FETCH_BY_TOKEN_URL, query)
+
+        self.assertEqual(found.status_code, 200, found.data)
+        self.assertEqual(found.data["id"], str(self.patient.external_id))
+
+        self.client.force_authenticate(user=self.create_user())
+        denied = self.client.get(FETCH_BY_TOKEN_URL, query)
+        self.assertEqual(denied.status_code, 404)
 
     def test_order_list_follows_care_authorization_and_lookup(self):
         order, _invoice, _item = self.make_order()
